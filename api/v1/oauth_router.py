@@ -508,6 +508,17 @@ async def oauth_callback(
         from fastapi.responses import RedirectResponse
         return RedirectResponse(url=redirect_url, status_code=302)
 
+    if isinstance(res_dict, dict) and res_dict.get("status") == "MFA_REQUIRED":
+        target_app = state_data.get("target_app_url") or computed_fallback
+        user_id = res_dict.get("user_id") or ""
+        challenge_id = res_dict.get("challenge_id") or ""
+        import urllib.parse
+        encoded_uid = urllib.parse.quote(str(user_id))
+        encoded_cid = urllib.parse.quote(str(challenge_id))
+        redirect_url = f"{target_app.rstrip('/')}/?mfa_required=true&user_id={encoded_uid}&challenge_id={encoded_cid}"
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse(url=redirect_url, status_code=302)
+
     return res_dict
 
 

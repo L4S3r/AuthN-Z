@@ -652,6 +652,8 @@ async def test_unset_allowlist_fails_safe_with_logged_warning(monkeypatch, caplo
     from api.dependencies import oauth_mgr
 
     monkeypatch.delenv("ALLOWED_FRONTEND_ORIGINS", raising=False)
+    from config import settings
+    monkeypatch.setattr(settings, "ALLOWED_FRONTEND_ORIGINS", "", raising=False)
     monkeypatch.setenv("FRONTEND_URL", "https://falqyn.l4s3r.site")
 
     google_provider = GoogleOAuth2Provider("dummy_client_id", "dummy_client_secret")
@@ -876,6 +878,50 @@ async def test_microsoft_oauth_pending_approval_path(monkeypatch):
         location = res.headers["location"]
         assert "pending_approval=true" in location
         assert "Account%20awaiting%20admin%20approval." in location
+
+
+@pytest.mark.asyncio
+async def test_oauth_callback_mfa_required_redirects_to_frontend(monkeypatch):
+    """Verify that when an OAuth user has 2FA enabled, callback redirects to frontend with MFA challenge params."""
+    from unittest.mock import AsyncMock
+    from api.v1 import oauth_router as oauth_router_mod
+    from oauth_provider import GoogleOAuth2Provider
+    from api.dependencies import oauth_mgr
+
+    provider = GoogleOAuth2Provider("dummy_client_id", "dummy_client_secret")
+    provider.exchange_code = AsyncMock(return_value={
+        "provider": "google",
+        "provider_user_id": "google-mfa-user-123",
+        "email": "mfa_user@example.com",
+        "email_verified": True,
+        "name": "MFA Test User",
+    })
+    oauth_mgr.register_provider("google", provider)
+
+    mock_resolve = AsyncMock(return_value={
+        "status": "MFA_REQUIRED",
+        "user_id": "bdeba783-c9d0-4c97-bddb-25571d0109a9",
+        "challenge_id": "b3b8fe92-d293-41b7-a9ca-3b8c0125695e",
+    })
+    monkeypatch.setattr(oauth_router_mod, "resolve_or_create_oauth_user", mock_resolve)
+
+    state = "google_mfa_state"
+    oauth_mgr.save_state(state, {
+        "provider": "google",
+        "code_verifier": "test_verifier",
+        "redirect_uri": "https://falqyn.l4s3r.site/api/v1/auth/oauth/google/callback",
+        "target_app_url": "https://falqyn.l4s3r.site",
+    })
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test", follow_redirects=False) as client:
+        res = await client.get(f"/auth/oauth/google/callback?code=test_code&state={state}")
+        assert res.status_code == 302
+        location = res.headers["location"]
+        assert "mfa_required=true" in location
+        assert "user_id=bdeba783-c9d0-4c97-bddb-25571d0109a9" in location
+        assert "challenge_id=b3b8fe92-d293-41b7-a9ca-3b8c0125695e" in location
+
 
 
 

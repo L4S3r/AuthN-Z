@@ -180,12 +180,12 @@ def clear_auth_cookies(response: Response, request: Request) -> None:
 
 
 def set_trusted_device_cookie(response: Response, request: Request, raw_token: str) -> None:
-    """Set scoped HttpOnly trusted device cookie with path=/auth."""
+    """Set HttpOnly trusted device cookie with path=/ so it is transmitted across all API and OAuth endpoints."""
     domain, is_https = get_cookie_domain_and_tls(request)
 
-    # Clear legacy path="/" cookie
-    response.delete_cookie(key="trusted_device", domain=domain, path="/", samesite="lax", secure=is_https)
-    response.delete_cookie(key="trusted_device", path="/", samesite="lax", secure=is_https)
+    # Clear legacy path="/auth" cookie
+    response.delete_cookie(key="trusted_device", domain=domain, path="/auth", samesite="lax", secure=is_https)
+    response.delete_cookie(key="trusted_device", path="/auth", samesite="lax", secure=is_https)
 
     response.set_cookie(
         key="trusted_device",
@@ -195,7 +195,7 @@ def set_trusted_device_cookie(response: Response, request: Request, raw_token: s
         samesite="lax",
         secure=is_https,
         domain=domain,
-        path="/auth",
+        path="/",
     )
 
 
@@ -203,11 +203,9 @@ def clear_trusted_device_cookie(response: Response, request: Request) -> None:
     """Clear trusted device cookie across all domain and path scopes."""
     domain, is_https = get_cookie_domain_and_tls(request)
 
-    response.delete_cookie(key="trusted_device", domain=domain, path="/auth", samesite="lax", secure=is_https)
-    response.delete_cookie(key="trusted_device", path="/auth", samesite="lax", secure=is_https)
-    if domain:
-        response.delete_cookie(key="trusted_device", domain=domain, path="/", samesite="lax", secure=is_https)
-    response.delete_cookie(key="trusted_device", path="/", samesite="lax", secure=is_https)
+    for p in ["/", "/auth"]:
+        response.delete_cookie(key="trusted_device", domain=domain, path=p, samesite="lax", secure=is_https)
+        response.delete_cookie(key="trusted_device", path=p, samesite="lax", secure=is_https)
 
 
 _in_memory_rate_limits: Dict[str, Tuple[int, float]] = {}
