@@ -40,10 +40,10 @@ async def test_cookie_domain_and_proxy_trust_resolution():
     assert domain is None
     assert is_https is False
 
-    # 2. Production domain fallback
+    # 2. Production host-only default (domain is None to prevent cross-subdomain leakage)
     req_prod = MockRequest(headers={"host": "tasks.l4s3r.site"}, url_scheme="https")
     domain, is_https = get_cookie_domain_and_tls(req_prod)
-    assert domain == ".l4s3r.site"
+    assert domain is None
     assert is_https is True
 
     # 3. Explicit COOKIE_DOMAIN override
@@ -56,9 +56,11 @@ async def test_cookie_domain_and_proxy_trust_resolution():
     finally:
         settings.COOKIE_DOMAIN = orig_domain
 
-    # 4. Trusted Proxy Headers toggle
+    # 4. Trusted Proxy Headers toggle with COOKIE_DOMAIN
     orig_proxy = settings.TRUSTED_PROXY_HEADERS
+    orig_domain = settings.COOKIE_DOMAIN
     settings.TRUSTED_PROXY_HEADERS = True
+    settings.COOKIE_DOMAIN = ".l4s3r.site"
     try:
         req_proxy = MockRequest(
             headers={
@@ -73,6 +75,7 @@ async def test_cookie_domain_and_proxy_trust_resolution():
         assert is_https is True
     finally:
         settings.TRUSTED_PROXY_HEADERS = orig_proxy
+        settings.COOKIE_DOMAIN = orig_domain
 
 
 @pytest.mark.asyncio

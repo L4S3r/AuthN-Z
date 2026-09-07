@@ -93,14 +93,7 @@ def get_cookie_domain_and_tls(request: Request) -> Tuple[Optional[str], bool]:
     if settings.COOKIE_DOMAIN:
         return settings.COOKIE_DOMAIN, is_https
 
-    # 4. If accessing via localhost / 127.0.0.1 / local IPs, use host-only cookies without forcing TLS
-    if host in ("localhost", "127.0.0.1", "0.0.0.0", "testserver") or host.endswith(".local"):
-        return None, is_https
-
-    # 5. Default domain matching fallback
-    if host.endswith(".l4s3r.site") or host == "l4s3r.site":
-        return ".l4s3r.site", is_https
-
+    # 4. Default to Host-Only cookies (domain=None) for all hosts, preventing cross-subdomain leakage
     return None, is_https
 
 
@@ -126,7 +119,7 @@ def set_auth_cookies(
         path="/",
     )
 
-    # 2. Set Refresh Token Cookie (7 day TTL, scoped to path=/auth)
+    # 2. Set Refresh Token Cookie (7 day TTL, scoped to path=/)
     if refresh_token:
         response.set_cookie(
             key="refresh_token",
@@ -136,7 +129,7 @@ def set_auth_cookies(
             samesite="lax",
             secure=is_https,
             domain=domain,
-            path="/auth",
+            path="/",
         )
 
     # 3. Set Anti-CSRF Token Cookie (readable by frontend client)
