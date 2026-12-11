@@ -1,0 +1,425 @@
+{
+  "schema_version": 1,
+  "generated_by": "python-v1.2.2",
+  "generated_at": "2026-12-11T11:44:03.593393+00:00",
+  "passwords": {
+    "argon2_params": {
+      "time_cost": 3,
+      "memory_cost_kib": 65536,
+      "parallelism": 4
+    },
+    "bcrypt_work_factor": 12,
+    "cases": [
+      {
+        "name": "bcrypt_ascii",
+        "algorithm": "bcrypt",
+        "password": "CorrectHorseBatteryStaple!2026",
+        "wrong_password": "WrongPassword!2026",
+        "hash": "$2b$12$PuMRNscvRWO6SuPOc0p8I.f.Q2pJbYlKrmBAHnIM.RSi7oQ1rHC6e",
+        "needs_rehash_for_argon2id": true,
+        "needs_rehash_for_bcrypt": false
+      },
+      {
+        "name": "argon2id_ascii",
+        "algorithm": "argon2id",
+        "password": "CorrectHorseBatteryStaple!2026",
+        "wrong_password": "WrongPassword!2026",
+        "hash": "$argon2id$v=19$m=65536,t=3,p=4$ETTWef6LZ6kRVpD2uZXzDQ$bF4BYfXoHCxlyyvw3bEeBjUHOhYl59d0oI1B98NcpUU",
+        "needs_rehash_for_argon2id": false,
+        "needs_rehash_for_bcrypt": true
+      },
+      {
+        "name": "argon2id_unicode",
+        "algorithm": "argon2id",
+        "password": "P\u00e4ssw\u00f6rd\ud83d\udd10123",
+        "wrong_password": "P\u00e4ssw\u00f6rd\ud83d\udd10124",
+        "hash": "$argon2id$v=19$m=65536,t=3,p=4$MEhx+niSX9r+UsjE32K9SQ$IGRacrMOdYrMHpg4LTLcXWKvBikVr+1BtLgPFWyzORc",
+        "needs_rehash_for_argon2id": false,
+        "needs_rehash_for_bcrypt": true
+      },
+      {
+        "name": "bcrypt_unicode",
+        "algorithm": "bcrypt",
+        "password": "P\u00e4ssw\u00f6rd\ud83d\udd10123",
+        "wrong_password": "P\u00e4ssw\u00f6rd\ud83d\udd10124",
+        "hash": "$2b$12$zFuNa6Z6NDzmEQlg2EAVw.lIaJhYgq1Z9h6kw1pgN9RT07Zb.7hwy",
+        "needs_rehash_for_argon2id": true,
+        "needs_rehash_for_bcrypt": false
+      }
+    ]
+  },
+  "jwt": {
+    "algorithm": "HS256",
+    "secret": "authnz-golden-compat-secret-32-bytes-minimum-key",
+    "valid_access_token": {
+      "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMTExMTExMS0yMjIyLTQzMzMtODQ0NC01NTU1NTU1NTU1NTUiLCJpYXQiOjE3NjU0NTAwMDAsImV4cCI6NDEwMjQ0NDgwMCwianRpIjoiYWFhYWFhYWEtYmJiYi00Y2NjLThkZGQtZWVlZWVlZWVlZWVlIiwidHlwZSI6ImFjY2VzcyIsInJvbGVzIjpbImFkbWluIiwiZGV2ZWxvcGVyIl0sIndvcmtzcGFjZV9pZCI6Ijk5OTk5OTk5LTg4ODgtNDc3Ny04NjY2LTU1NTU1NTU1NTU1NSIsIndvcmtzcGFjZV9yb2xlIjoiYWRtaW4ifQ.HHy3nxlM0FZaF3fDJSmLPUrOwKfUzcOT1FTBlcMHbq4",
+      "expected_claims": {
+        "sub": "11111111-2222-4333-8444-555555555555",
+        "iat": 1765450000,
+        "exp": 4102444800,
+        "jti": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        "type": "access",
+        "roles": [
+          "admin",
+          "developer"
+        ],
+        "workspace_id": "99999999-8888-4777-8666-555555555555",
+        "workspace_role": "admin"
+      }
+    },
+    "valid_refresh_token": {
+      "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMTExMTExMS0yMjIyLTQzMzMtODQ0NC01NTU1NTU1NTU1NTUiLCJpYXQiOjE3NjU0NTAwMDAsImV4cCI6NDEwMjQ0NDgwMCwianRpIjoiYmJiYmJiYmItY2NjYy00ZGRkLThlZWUtZmZmZmZmZmZmZmZmIiwiZmFtaWx5X2lkIjoiZmZmZmZmZmYtMDAwMC00MTExLTgyMjItMzMzMzMzMzMzMzMzIiwidHlwZSI6InJlZnJlc2giLCJyb2xlcyI6WyJhZG1pbiIsImRldmVsb3BlciJdfQ.75ouHZRaPVUhC2vxDfBCO9bNBLda0lUieFdy2rvqH7U",
+      "expected_claims": {
+        "sub": "11111111-2222-4333-8444-555555555555",
+        "iat": 1765450000,
+        "exp": 4102444800,
+        "jti": "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+        "family_id": "ffffffff-0000-4111-8222-333333333333",
+        "type": "refresh",
+        "roles": [
+          "admin",
+          "developer"
+        ]
+      }
+    },
+    "expired_access_token": {
+      "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMTExMTExMS0yMjIyLTQzMzMtODQ0NC01NTU1NTU1NTU1NTUiLCJpYXQiOjE1Nzc4MzU5MDAsImV4cCI6MTU3NzgzNjgwMCwianRpIjoiY2NjY2NjY2MtZGRkZC00ZWVlLThmZmYtMDAwMDAwMDAwMDAwIiwidHlwZSI6ImFjY2VzcyIsInJvbGVzIjpbInZpZXdlciJdfQ._wHTVt-OxN5UDL2LEcS2pd4zM0g5Z2JiArwDr_2gbhk",
+      "expected_claims": {
+        "sub": "11111111-2222-4333-8444-555555555555",
+        "iat": 1577835900,
+        "exp": 1577836800,
+        "jti": "cccccccc-dddd-4eee-8fff-000000000000",
+        "type": "access",
+        "roles": [
+          "viewer"
+        ]
+      }
+    }
+  },
+  "mfa": {
+    "secret_base32": "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
+    "issuer": "Auth N&Z",
+    "account_name": "alice@example.com",
+    "provisioning_uri": "otpauth://totp/Auth%20N%26Z:alice%40example.com?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Auth%20N%26Z&algorithm=SHA1&digits=6&period=30",
+    "totp_vectors": [
+      {
+        "unix_timestamp": 0,
+        "code": "702218"
+      },
+      {
+        "unix_timestamp": 59,
+        "code": "503347"
+      },
+      {
+        "unix_timestamp": 1111111109,
+        "code": "088309"
+      },
+      {
+        "unix_timestamp": 1700000000,
+        "code": "406058"
+      },
+      {
+        "unix_timestamp": 1765450000,
+        "code": "565618"
+      }
+    ],
+    "backup_codes": [
+      {
+        "plaintext": "AbCd2345Ef",
+        "sha256_hex": "5f42ea7a8c05599a812a728be1fea966bf1bdf9e27ffe2ff0d15dbe1194bb70d"
+      },
+      {
+        "plaintext": "XyZ98765Mn",
+        "sha256_hex": "29284b4340a6461704ef714a11623dbd049472d4450c174a156359b6bca13ffa"
+      },
+      {
+        "plaintext": "QwErTyUiOp",
+        "sha256_hex": "9d387a6f1bbe43d28fd234d5940c4e9d8396ac85d5218113f9249c08cd8b6e61"
+      }
+    ]
+  },
+  "webauthn": {
+    "rp_id": "localhost",
+    "origin": "http://localhost:3000",
+    "credentials": [
+      {
+        "alg_name": "ES256",
+        "cose_alg": -7,
+        "aaguid_hex": "0102030405060708090a0b0c0d0e0f10",
+        "credential_id_b64url": "Z29sZGVuX2VzMjU2X2NyZWRfaWRfMDAwMQ",
+        "public_key_b64url": "AQIDBAUGBwgJCgsMDQ4PEAAZZ29sZGVuX2VzMjU2X2NyZWRfaWRfMDAwMaUBAgMmIAEhWCCPDik1S1D9CkurHX2uKxFfAyMSr2mhWy61EtWQEp7a2CJYIL_DZ51tnNoaLbfBOTNc6E8naWVDn0eOLkDoqgaeOZj8",
+        "sign_count": 0,
+        "assertion": {
+          "challenge": "golden-webauthn-challenge-1234567890",
+          "client_data_json_b64url": "eyJ0eXBlIjogIndlYmF1dGhuLmdldCIsICJjaGFsbGVuZ2UiOiAiZ29sZGVuLXdlYmF1dGhuLWNoYWxsZW5nZS0xMjM0NTY3ODkwIiwgIm9yaWdpbiI6ICJodHRwOi8vbG9jYWxob3N0OjMwMDAifQ",
+          "authenticator_data_b64url": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ",
+          "signature_b64url": "MEUCIQDcv84YZ-DrHxYPb3zSqSpb2ofDuzaFvZUQbaXQW8NPuAIgQXCljKjcU3A-qBEPnu5gFplL3qLyd_FhBbndliOrESg",
+          "incoming_sign_count": 1
+        }
+      },
+      {
+        "alg_name": "EdDSA",
+        "cose_alg": -8,
+        "aaguid_hex": "1112131415161718191a1b1c1d1e1f20",
+        "credential_id_b64url": "Z29sZGVuX2VkZHNhX2NyZWRfaWRfMDAwMg",
+        "public_key_b64url": "ERITFBUWFxgZGhscHR4fIAAZZ29sZGVuX2VkZHNhX2NyZWRfaWRfMDAwMqQBAQMnIAYhWCDOjZ0T1SGyDbkS58xmIZ3pKNxceCMH_ighEUg-YHBDgw",
+        "sign_count": 0
+      },
+      {
+        "alg_name": "RS256",
+        "cose_alg": -257,
+        "aaguid_hex": "2122232425262728292a2b2c2d2e2f30",
+        "credential_id_b64url": "Z29sZGVuX3JzMjU2X2NyZWRfaWRfMDAwMw",
+        "public_key_b64url": "ISIjJCUmJygpKissLS4vMAAZZ29sZGVuX3JzMjU2X2NyZWRfaWRfMDAwM6QBAwM5AQAgWQEAkUG3SuQm2d7CuDtb4Qm6wK9RPRzBrjhMCtB9X5Gi6z0jDZPoY6DX7SxJUBfXrk6QaR47g-3Hs7Df7bgIOrbASgZAJmfPKiBb4EVpXTckgQHNndgA9J1JO-R_cgkdiisfHcMFnS0xkR-vo69RATzuGpXIMGgPUNmu2hhpEXIk_F6d6CmbAHmImoaFpdBLlMKUOLecZq_mEeRYZAjqQLS1LbPWv-FpOOa6yx4F5toUJzbjg1Vw9UTMvr2-4dgMmHgLdzGy3v4AIeGjYgoryA3M-YCZFA9ogGcc5mW9d_P8wAf3XZQDLB6pYSpxtkYOdqZOFpKLl6wHTI1KxPVzbq2osyFDAQAB",
+        "sign_count": 0
+      }
+    ]
+  },
+  "etag_and_device": {
+    "etags": [
+      {
+        "payload": {
+          "status": "SUCCESS",
+          "count": 0,
+          "passkeys": []
+        },
+        "etag": "W/\"70ca082977343e4f\""
+      },
+      {
+        "payload": {
+          "id": "11111111-2222-4333-8444-555555555555",
+          "email": "alice@example.com",
+          "roles": [
+            "viewer"
+          ],
+          "metadata": {
+            "clearance": 2,
+            "department": "Engineering"
+          }
+        },
+        "etag": "W/\"e60187f8b16ae7d8\""
+      }
+    ],
+    "device_labels": [
+      {
+        "user_agent": null,
+        "expected_label": "Unknown Browser / Device"
+      },
+      {
+        "user_agent": "",
+        "expected_label": "Unknown Browser / Device"
+      },
+      {
+        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "expected_label": "Google Chrome on Windows"
+      },
+      {
+        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 Edg/122.0.0.0",
+        "expected_label": "Microsoft Edge on Windows"
+      },
+      {
+        "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3 Safari/605.1.15",
+        "expected_label": "Apple Safari on macOS"
+      },
+      {
+        "user_agent": "Mozilla/5.0 (X11; Linux x86_64; rv:123.0) Gecko/20100101 Firefox/123.0",
+        "expected_label": "Mozilla Firefox on Linux"
+      },
+      {
+        "user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.3 Mobile/15E148 Safari/604.1",
+        "expected_label": "Apple Safari on macOS"
+      },
+      {
+        "user_agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Mobile Safari/537.36",
+        "expected_label": "Google Chrome on Android"
+      }
+    ],
+    "device_token_hash": {
+      "raw_token": "golden_trusted_device_token_abcdefghijklmnopqrstuvwxyz",
+      "sha256_hex": "16c10437a7a7d7d6d08c6e9ba57c9c555705fd4a9bf0b23a2be6736e6c6b1fc1"
+    }
+  },
+  "policy": {
+    "policy_hash": "43f78613462223e7",
+    "has_role": [
+      {
+        "caller": "superadmin",
+        "required": "admin",
+        "expected": true
+      },
+      {
+        "caller": "admin",
+        "required": "developer",
+        "expected": true
+      },
+      {
+        "caller": "viewer",
+        "required": "editor",
+        "expected": false
+      },
+      {
+        "caller": "developer",
+        "required": "developer",
+        "expected": true
+      },
+      {
+        "caller": "unknown",
+        "required": "viewer",
+        "expected": false
+      }
+    ],
+    "has_permission": [
+      {
+        "roles": [
+          "superadmin"
+        ],
+        "permission": "anything:delete",
+        "expected": true
+      },
+      {
+        "roles": [
+          "admin"
+        ],
+        "permission": "workspaces:manage_members",
+        "expected": true
+      },
+      {
+        "roles": [
+          "developer"
+        ],
+        "permission": "workspaces:delete",
+        "expected": false
+      },
+      {
+        "roles": [
+          "viewer"
+        ],
+        "permission": "workspaces:read",
+        "expected": true
+      },
+      {
+        "roles": [
+          "viewer"
+        ],
+        "permission": "workspaces:update",
+        "expected": false
+      }
+    ],
+    "abac": [
+      {
+        "name": "owner_read_allowed",
+        "subject": {
+          "id": "u-1",
+          "email": "u1@example.com",
+          "roles": [
+            "viewer"
+          ],
+          "clearance": 1,
+          "department": "General"
+        },
+        "action": "read",
+        "resource_type": "documents",
+        "resource_attributes": {
+          "owner_id": "u-1",
+          "required_clearance": 5,
+          "department": "Secret"
+        },
+        "expected": true
+      },
+      {
+        "name": "public_read_allowed",
+        "subject": {
+          "id": "u-2",
+          "email": "u2@example.com",
+          "roles": [
+            "viewer"
+          ],
+          "clearance": 1,
+          "department": "General"
+        },
+        "action": "read",
+        "resource_type": "documents",
+        "resource_attributes": {
+          "owner_id": "u-1",
+          "is_public": true
+        },
+        "expected": true
+      },
+      {
+        "name": "public_write_denied",
+        "subject": {
+          "id": "u-2",
+          "email": "u2@example.com",
+          "roles": [
+            "viewer"
+          ],
+          "clearance": 1,
+          "department": "General"
+        },
+        "action": "write",
+        "resource_type": "documents",
+        "resource_attributes": {
+          "owner_id": "u-1",
+          "is_public": true
+        },
+        "expected": false
+      },
+      {
+        "name": "clearance_and_dept_allowed",
+        "subject": {
+          "id": "u-3",
+          "email": "u3@example.com",
+          "roles": [
+            "viewer"
+          ],
+          "clearance": 3,
+          "department": "Security"
+        },
+        "action": "read",
+        "resource_type": "documents",
+        "resource_attributes": {
+          "owner_id": "u-1",
+          "required_clearance": 3,
+          "department": "security"
+        },
+        "expected": true
+      },
+      {
+        "name": "clearance_insufficient_denied",
+        "subject": {
+          "id": "u-3",
+          "email": "u3@example.com",
+          "roles": [
+            "viewer"
+          ],
+          "clearance": 2,
+          "department": "Security"
+        },
+        "action": "read",
+        "resource_type": "documents",
+        "resource_attributes": {
+          "owner_id": "u-1",
+          "required_clearance": 3,
+          "department": "Security"
+        },
+        "expected": false
+      }
+    ],
+    "cache_keys": [
+      {
+        "subject_id": "11111111-2222-4333-8444-555555555555",
+        "action": "read",
+        "resource": "workspaces/ws-1",
+        "scope": null,
+        "expected_key": "authnz:perm_cache:60b29c70f350e833"
+      },
+      {
+        "subject_id": "11111111-2222-4333-8444-555555555555",
+        "action": "update",
+        "resource": "workspaces/ws-1",
+        "scope": "ws-1",
+        "expected_key": "authnz:perm_cache:4b276940324a8630"
+      }
+    ]
+  }
+}
