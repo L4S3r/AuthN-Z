@@ -42,7 +42,8 @@ def _find_authnz_binary() -> pathlib.Path:
 @pytest.fixture(scope="session")
 def live_base_url() -> str:
     if EXTERNAL_BASE_URL:
-        return EXTERNAL_BASE_URL
+        yield EXTERNAL_BASE_URL
+        return
 
     binary = _find_authnz_binary()
     port = _find_free_port()
