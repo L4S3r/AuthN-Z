@@ -1,0 +1,21 @@
+{
+  "name": "@l4s3r/authnz",
+  "version": "2.0.0",
+  "description": "Native Node.js bindings (napi-rs) for the Auth N&Z Rust IAM core.",
+  "license": "MIT",
+  "main": "index.js",
+  "types": "index.d.ts",
+  "napi": {
+    "name": "authnz-node",
+    "triples": {
+      "defaults": true
+    }
+  },
+  "scripts": {
+    "build": "napi build --platform --release",
+    "build:debug": "napi build --platform"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^2.18.0"
+  }
+}

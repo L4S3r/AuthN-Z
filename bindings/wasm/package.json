@@ -1,0 +1,11 @@
+{
+  "name": "@l4s3r/authnz-wasm",
+  "version": "2.0.0",
+  "description": "Verify-only WebAssembly bindings for Auth N&Z (JWKS JWT verification, Standard Webhooks, RBAC/ABAC policy evaluation).",
+  "license": "MIT",
+  "scripts": {
+    "build:web": "wasm-pack build --target web --release",
+    "build:bundler": "wasm-pack build --target bundler --release",
+    "build:nodejs": "wasm-pack build --target nodejs --release"
+  }
+}
