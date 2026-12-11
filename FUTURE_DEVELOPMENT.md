@@ -1,6 +1,8 @@
 # Auth N&Z - Future Development and Roadmap
 
-This document outlines strategic enhancements, production hardening steps, and advanced feature expansions for the Auth N&Z system.
+> **v2.0 Architecture Note:** All v1 roadmap items below were completed and subsequently rewritten in **Rust** (`crates/authnz-{core,store,server,cli}`) with a language-agnostic surface (EdDSA JWKS, RFC 7662 introspection, reverse-proxy forward-auth, Standard Webhooks, polyglot SDKs, and PyO3/napi-rs/WASM native bindings). See [`docs/plans/2026-12-11-rust-rewrite.md`](docs/plans/2026-12-11-rust-rewrite.md) and [`docs/integration/language-agnostic.md`](docs/integration/language-agnostic.md) for current v2.0 architecture.
+
+This document preserves the original v1 roadmap and infrastructure runbooks (including the Mini-Server & VPS Production QoL Runbook in Section 8).
 
 ---
 

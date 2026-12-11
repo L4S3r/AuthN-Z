@@ -1,9 +1,8 @@
 # Auth N&Z - Comprehensive Engineering Roadmap & Future Improvements
 
 **Project:** Auth N&Z (Identity, Authentication & Authorization Engine)  
-**Location:** `C:\Users\Lenovo\Documents\Auth N&Z`  
-**Status:** Stable Core Engine (v1.0) $\rightarrow$ Evolving to Universal Reusable Python IAM & Enterprise Security Gateway  
-**Document Target:** Prioritized actionable improvements across Architecture, Security, Packaging, Observability, and Developer Experience.
+**Status:** v1.x Roadmap Completed & Superseded by **v2.0 Rust Language-Agnostic Rewrite** (see [`docs/plans/2026-12-11-rust-rewrite.md`](docs/plans/2026-12-11-rust-rewrite.md) and [`docs/integration/language-agnostic.md`](docs/integration/language-agnostic.md)).  
+**Document Target:** Historical v1 engineering phases and TaskTracker QoL hardening reference.
 
 ---
 
