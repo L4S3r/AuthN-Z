@@ -1,7 +1,7 @@
 # Auth N&Z - Comprehensive Engineering Roadmap & Future Improvements
 
 **Project:** Auth N&Z (Identity, Authentication & Authorization Engine)  
-**Status:** v1.x Roadmap Completed & Superseded by **v2.0 Rust Language-Agnostic Rewrite** (see [`docs/plans/2026-12-11-rust-rewrite.md`](docs/plans/2026-12-11-rust-rewrite.md) and [`docs/integration/language-agnostic.md`](docs/integration/language-agnostic.md)).  
+**Status:** v1.x Roadmap Completed & Superseded by **v2.0+ Rust Language-Agnostic Rewrite** (see [`plans/2026-12-11-rust-rewrite.md`](plans/2026-12-11-rust-rewrite.md), [`FUTURE_DEVELOPMENT.md`](FUTURE_DEVELOPMENT.md), and [`integration/language-agnostic.md`](integration/language-agnostic.md)).  
 **Document Target:** Historical v1 engineering phases and TaskTracker QoL hardening reference.
 
 ---

@@ -1,8 +1,64 @@
-# Auth N&Z - Future Development and Roadmap
+# Auth N&Z — Future Development and Roadmap
 
-> **v2.0 Architecture Note:** All v1 roadmap items below were completed and subsequently rewritten in **Rust** (`crates/authnz-{core,store,server,cli}`) with a language-agnostic surface (EdDSA JWKS, RFC 7662 introspection, reverse-proxy forward-auth, Standard Webhooks, polyglot SDKs, and PyO3/napi-rs/WASM native bindings). See [`docs/plans/2026-12-11-rust-rewrite.md`](docs/plans/2026-12-11-rust-rewrite.md) and [`docs/integration/language-agnostic.md`](docs/integration/language-agnostic.md) for current v2.0 architecture.
+> **v2.1 Architecture Note:** All v1 roadmap items below were completed and rewritten in **Rust** (`crates/authnz-{core,store,server,cli}`) with a language-agnostic surface (live-rotating EdDSA JWKS, OAuth 2.1 M2M tokens, RFC 7662 introspection, reverse-proxy forward-auth, embedded `regorus` Rego v1 engine, WebAuthn Level 3 Passkeys, Magic Link/OTP, Dynamic OIDC & Pure-Rust SAML 2.0 SP, Standard Webhooks, zero-CDN Admin Console UI at `/admin/ui`, live `utoipa` OpenAPI 3.1, 8 backend SDKs, `@l4s3r/authnz-client` Browser/React/Vue SDK, and PyO3/napi-rs/WASM/C-FFI native bindings).
+>
+> See the completed implementation plans:
+> - [Rust Language-Agnostic Rewrite](plans/2026-12-11-rust-rewrite.md)
+> - [Live Signing Key Hot-Reload & Redis Pub/Sub Cluster Sync](plans/2026-12-11-live-signing-keys-hot-reload.md)
+> - [Email Verification, Magic Link / 6-Digit OTP & Account Linking](plans/2026-12-11-email-verification-magic-link-identities.md)
+> - [WebAuthn Level 3 Passkeys & Indexed Credentials](plans/2026-12-11-webauthn-level3-passkeys.md)
+> - [Dynamic Generic OIDC, Pure-Rust SAML 2.0 SP & OAuth 2.1 M2M Tokens](plans/2026-12-11-oidc-saml-m2m-sso.md)
+> - [Browser / React 18–19 / Vue 3 Client SDK (`@l4s3r/authnz-client`)](plans/2026-12-12-frontend-client-sdk.md)
+> - [Live OpenAPI 3.1 (`utoipa`), Embedded `regorus` Rego v1 & Admin Console UI](plans/2026-12-12-openapi-regorus-admin-ui.md)
+> - [Language-Agnostic Integration Guide](integration/language-agnostic.md)
 
-This document preserves the original v1 roadmap and infrastructure runbooks (including the Mini-Server & VPS Production QoL Runbook in Section 8).
+---
+
+## v2.2+ Next Wave Roadmap (Closing the Final Gap to a 9.5/10 Self-Hosted IAM)
+
+Following the critical self-hosted audit against Supabase Auth (GoTrue), BetterAuth, Firebase Auth, and Keycloak, the next wave focuses on **distribution, security assurance, enterprise provisioning, and consumer UX polish**:
+
+### Wave 1 — Packaging, Public Registries & One-Command Self-Hosting (Highest ROI)
+- **Multi-Arch Container Images:** Automated GitHub Actions release pipeline publishing minimal distroless `ghcr.io/l4s3r/authnz` images (`linux/amd64`, `linux/arm64`) with SBOM & Cosign provenance signatures.
+- **Official Helm Chart & Compose Profiles:** Production Kubernetes Helm chart (`deploy/helm/authnz/`) with HPA, PDB, Prometheus `ServiceMonitor`, and pre-wired Caddy/Traefik ingress forward-auth templates.
+- **Public SDK Registry Releases:** Automated release workflows publishing:
+  - npm: `@l4s3r/authnz-client`, `@l4s3r/authnz-sdk`, `@l4s3r/authnz`, `@l4s3r/authnz-wasm`
+  - Go module version tags (`sdks/go/v2.x.y`)
+  - NuGet (`L4s3r.AuthNZ`), Maven Central (`dev.authnz`), Packagist (`l4s3r/authnz`), RubyGems (`authnz`)
+  - Crates.io (`authnz-core`, `authnz-store`, `authnz-server`, `authnz-cli`)
+
+### Wave 2 — Security Fuzzing & Real-World SAML 2.0 / WebAuthn Interop Hardening
+- **Continuous Fuzzing (`cargo-fuzz`):** Fuzz targets for the pure-Rust SAML 2.0 XML/C14N/XML-DSig parser (`crates/authnz-core/src/saml.rs`) and WebAuthn Level 3 CBOR/attestation verifier (`crates/authnz-core/src/webauthn_compat.rs`) running in scheduled CI.
+- **SAML 2.0 Enterprise Edge Cases:**
+  - Support `<saml:EncryptedAssertion>` (XML-Enc AES-GCM/AES-CBC + RSA-OAEP decryption using SP encryption keypair).
+  - Support `InclusiveNamespaces PrefixList` in Exclusive C14N and XML comment preservation rules.
+  - SAML 2.0 Single Logout (**SLO**) HTTP-Redirect / HTTP-POST bindings.
+- **Live IdP Interop CI Suite:** Containerized Keycloak & Mock-Okta/Entra SAML/OIDC interop verification covering real IdP metadata quirks.
+
+### Wave 3 — Enterprise Directory Sync (SCIM 2.0) & OAuth 2.1 IdP Mode
+- **SCIM 2.0 Provisioning (`/scim/v2/Users`, `/scim/v2/Groups`):** Bearer-token-authenticated SCIM 2.0 server per workspace so Okta, Microsoft Entra ID, and Google Workspace automatically sync employee onboarding, group-to-role mapping, and instant offboarding/session revocation.
+- **OAuth 2.1 Authorization Server / IdP Mode (Opt-In):** Let Auth N&Z act as a full OIDC Identity Provider for third-party OAuth clients (`GET /oauth/authorize` + consent screen + `authorization_code` with PKCE + refresh/ID token issuance + Dynamic Client Registration).
+
+### Wave 4 — Consumer Auth Polish, Abuse Protection & Customizable Emails
+- **Bot & Abuse Gate:** Pluggable **Cloudflare Turnstile**, **hCaptcha**, and **reCAPTCHA v3** verification middleware on `/auth/register`, `/auth/login`, `/auth/magic-link/request`, and `/auth/forgot-password`.
+- **Phone / SMS & WhatsApp OTP:** Pluggable SMS provider trait (`Twilio`, `AWS SNS`, `Vonage`, custom webhook sender) for phone-number signup, MFA, and passwordless OTP.
+- **Anonymous / Guest Account Upgrade:** Issue low-privilege guest sessions (`POST /auth/anonymous`) that seamlessly promote to permanent password, passkey, or OAuth accounts preserving the same `user_id`.
+- **Customizable Localized Email Templates:** File- or database-backed Handlebars/MJML HTML + plain-text templates with per-locale overrides (`en`, `ar`, `fr`, `de`, `es`, etc.) and custom branding.
+
+### Wave 5 — Admin Console Depth, Drop-In UI Kits & Mobile SDKs
+- **Richer Self-Hosted Admin Console (`/admin/ui`):**
+  - Audited superadmin **user impersonation** (time-bounded token + `CRITICAL` audit event + banner).
+  - Live **active session inspector** & per-session / per-user force-logout.
+  - Trigger verification email / password reset links directly from the Users tab.
+  - Workspace explorer & membership editor, plus visual RBAC/ABAC rule editor.
+- **Optional Drop-In Frontend UI Components:** Pre-styled accessible components built on top of `@l4s3r/authnz-client` (`<AuthSignIn />`, `<PasskeyManager />`, `<MfaEnroll />`, `<WorkspaceSwitcher />`).
+- **Native Mobile Client SDKs:** First-class Swift (iOS/macOS), Kotlin (Android), and Flutter/Dart SDKs with native Keychain/Keystore storage and platform Passkey (`ASAuthorizationController` / `CredentialManager`) helpers.
+
+---
+
+## Historical v1 Completed Roadmap & Production Runbooks
+
+This section preserves the original v1 roadmap (all completed and ported to Rust in v2.0+) and infrastructure runbooks (including the Mini-Server & VPS Production QoL Runbook in Section 8).
 
 ---
 
