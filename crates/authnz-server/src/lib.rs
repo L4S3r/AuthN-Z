@@ -470,6 +470,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(routes::device_trust::router())
         .merge(routes::webauthn::router())
         .merge(routes::oauth::router())
+        .merge(routes::saml::router())
+        .merge(routes::sso_admin::router())
         .merge(routes::workspaces::router())
         .merge(routes::audit::router())
         .merge(routes::policy::router())
@@ -1348,5 +1350,478 @@ mod tests {
             del_blocked.json::<Value>().await.unwrap()["code"],
             json!("CANNOT_UNLINK_LAST_IDENTITY")
         );
+    }
+
+    async fn seed_superadmin_and_token(state: &Arc<AppState>) -> String {
+        let admin = state
+            .store
+            .create_user(authnz_store::CreateUserInput {
+                username: format!("admin_{}", &Uuid::new_v4().simple().to_string()[..6]),
+                email: format!(
+                    "admin_{}@example.com",
+                    &Uuid::new_v4().simple().to_string()[..6]
+                ),
+                hashed_password: "hash".into(),
+                is_active: true,
+                roles: vec!["superadmin".into()],
+                metadata: json!({}),
+            })
+            .await
+            .unwrap();
+        let mut claims = serde_json::Map::new();
+        claims.insert("roles".into(), json!(["superadmin"]));
+        state
+            .jwt
+            .read()
+            .await
+            .create_access_token(&admin.id.to_string(), Some(claims), 900)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oauth21_client_credentials_m2m_scope_attenuation_and_revocation() {
+        let cfg = test_ed25519_config(3600);
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+        let admin_tok = seed_superadmin_and_token(&state).await;
+
+        // 1. Provision M2M service client
+        let created: Value = client
+            .post(format!("{base}/admin/service-clients"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({
+                "name": "Billing Worker",
+                "scopes": ["read:tasks", "introspect"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cid = created["client_id"].as_str().unwrap().to_string();
+        let csec = created["client_secret"].as_str().unwrap().to_string();
+
+        // 2. Unauthorized scope request must fail with 400 invalid_scope
+        let bad_scope = client
+            .post(format!("{base}/oauth/token"))
+            .basic_auth(&cid, Some(&csec))
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("scope", "delete:all"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_scope.status(), 400);
+        assert_eq!(
+            bad_scope.json::<Value>().await.unwrap()["error"],
+            json!("invalid_scope")
+        );
+
+        // 3. Valid attenuated scope request mints EdDSA M2M JWT
+        let tok_resp = client
+            .post(format!("{base}/oauth/token"))
+            .basic_auth(&cid, Some(&csec))
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("scope", "read:tasks"),
+                ("audience", "https://billing.internal"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tok_resp.status(), 200);
+        let tok_body: Value = tok_resp.json().await.unwrap();
+        assert_eq!(tok_body["token_type"], json!("Bearer"));
+        assert_eq!(tok_body["scope"], json!("read:tasks"));
+        let m2m_jwt = tok_body["access_token"].as_str().unwrap();
+
+        // Verify statelessly via JWKS
+        let jwks: authnz_core::Jwks = client
+            .get(format!("{base}/.well-known/jwks.json"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let verified = authnz_core::token::verify_token_with_jwks(m2m_jwt, &jwks)
+            .expect("M2M JWT JWKS verify");
+        assert_eq!(verified.sub, format!("client:{cid}"));
+        assert_eq!(verified.extra.get("token_use"), Some(&json!("m2m")));
+        assert_eq!(
+            verified.extra.get("aud"),
+            Some(&json!("https://billing.internal"))
+        );
+
+        // Introspect reports active = true
+        let intro_ok: Value = client
+            .post(format!("{base}/oauth/introspect"))
+            .basic_auth(&cid, Some(&csec))
+            .json(&json!({ "token": m2m_jwt }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(intro_ok["active"], json!(true));
+        assert_eq!(intro_ok["client_id"], json!(cid));
+        assert_eq!(intro_ok["token_use"], json!("m2m"));
+
+        // 4. Delete service client -> instant revocation on /oauth/token and /oauth/introspect
+        let del = client
+            .delete(format!("{base}/admin/service-clients/{cid}"))
+            .bearer_auth(&admin_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), 200);
+
+        let after_del = client
+            .post(format!("{base}/oauth/token"))
+            .basic_auth(&cid, Some(&csec))
+            .form(&[("grant_type", "client_credentials")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(after_del.status(), 401);
+
+        let intro_revoked: Value = client
+            .post(format!("{base}/oauth/introspect"))
+            .json(&json!({ "token": m2m_jwt }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(intro_revoked["active"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn dynamic_generic_oidc_discovery_jwks_and_home_realm_discovery() {
+        use axum::{routing::get, routing::post, Json as AxumJson};
+        use tokio::sync::Mutex;
+
+        // 1. Spawn in-process mock OIDC IdP (discovery + JWKS + token + userinfo)
+        let idp_kp = Ed25519KeyPair::generate(Some("mock-idp-k1".into())).unwrap();
+        let idp_jwt = Arc::new(JwtService::ed25519(idp_kp, None));
+        let expected_nonce_slot: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+
+        let idp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let idp_addr = idp_listener.local_addr().unwrap();
+        let idp_base = format!("http://{idp_addr}");
+
+        let disc_base = idp_base.clone();
+        let jwks_svc = idp_jwt.clone();
+        let tok_svc = idp_jwt.clone();
+        let tok_base = idp_base.clone();
+        let tok_nonce = expected_nonce_slot.clone();
+
+        let idp_router = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || {
+                    let b = disc_base.clone();
+                    async move {
+                        AxumJson(json!({
+                            "issuer": b,
+                            "authorization_endpoint": format!("{b}/authorize"),
+                            "token_endpoint": format!("{b}/token"),
+                            "userinfo_endpoint": format!("{b}/userinfo"),
+                            "jwks_uri": format!("{b}/.well-known/jwks.json"),
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/.well-known/jwks.json",
+                get(move || {
+                    let svc = jwks_svc.clone();
+                    async move { AxumJson(serde_json::to_value(svc.jwks()).unwrap()) }
+                }),
+            )
+            .route(
+                "/token",
+                post(move || {
+                    let svc = tok_svc.clone();
+                    let iss = tok_base.clone();
+                    let nonce_lock = tok_nonce.clone();
+                    async move {
+                        let nonce = nonce_lock.lock().await.clone();
+                        let mut extra = serde_json::Map::new();
+                        extra.insert("iss".into(), json!(iss));
+                        extra.insert("aud".into(), json!("acme-client-id"));
+                        extra.insert("nonce".into(), json!(nonce));
+                        extra.insert("email".into(), json!("ceo@acme.example"));
+                        extra.insert("name".into(), json!("Acme CEO"));
+                        let id_token = svc
+                            .create_access_token("okta-sub-999", Some(extra), 300)
+                            .unwrap();
+                        AxumJson(json!({
+                            "access_token": "mock-idp-at",
+                            "id_token": id_token,
+                            "token_type": "Bearer",
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/userinfo",
+                get(|| async {
+                    AxumJson(json!({
+                        "sub": "okta-sub-999",
+                        "email": "ceo@acme.example",
+                        "picture": "https://cdn.acme.example/ceo.png",
+                    }))
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(idp_listener, idp_router).await;
+        });
+
+        // 2. Boot Auth N&Z and register dynamic OIDC provider via superadmin API
+        let cfg = test_ed25519_config(3600);
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let admin_tok = seed_superadmin_and_token(&state).await;
+
+        let create_res = client
+            .post(format!("{base}/admin/sso/providers"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({
+                "slug": "acme-okta",
+                "display_name": "Acme Okta",
+                "protocol": "oidc",
+                "issuer_url": idp_base,
+                "client_id": "acme-client-id",
+                "client_secret": "super-secret-oidc-val",
+                "email_domains": ["acme.example"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), 201);
+        let create_json: Value = create_res.json().await.unwrap();
+        assert_eq!(create_json["provider"]["has_client_secret"], json!(true));
+        assert!(create_json["provider"].get("client_secret").is_none());
+
+        // 3. Home Realm Discovery matches acme.example
+        let disc: Value = client
+            .post(format!("{base}/auth/sso/discover"))
+            .json(&json!({ "email": "ceo@acme.example" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(disc["matched"], json!(true));
+        assert_eq!(disc["providers"][0]["slug"], json!("acme-okta"));
+
+        // 4. Start OIDC login -> extract state & nonce -> complete callback
+        let login_init: Value = client
+            .get(format!("{base}/auth/oauth/acme-okta/login"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let oauth_state = login_init["state"].as_str().unwrap();
+        let auth_url = login_init["authorization_url"].as_str().unwrap();
+        let nonce_val = auth_url
+            .split("nonce=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .unwrap()
+            .to_string();
+        *expected_nonce_slot.lock().await = nonce_val;
+
+        let cb = client
+            .get(format!(
+                "{base}/auth/oauth/acme-okta/callback?code=mock_code&state={oauth_state}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cb.status(), 302);
+        let loc = cb.headers().get("location").unwrap().to_str().unwrap();
+        assert!(loc.contains("provider=acme-okta&is_new_user=true"));
+
+        let provisioned = state
+            .store
+            .get_user_by_identifier("ceo@acme.example")
+            .await
+            .unwrap()
+            .expect("OIDC user provisioned");
+        assert!(provisioned.is_email_verified());
+        let idents = state
+            .store
+            .list_user_identities(provisioned.id)
+            .await
+            .unwrap();
+        assert_eq!(idents.len(), 1);
+        assert_eq!(idents[0].provider, "acme-okta");
+        assert_eq!(idents[0].provider_user_id, "okta-sub-999");
+    }
+
+    #[tokio::test]
+    async fn saml2_sp_metadata_authn_request_acs_replay_and_tamper() {
+        use base64::engine::general_purpose::STANDARD;
+        use rsa::pkcs1::EncodeRsaPublicKey;
+        use rsa::pkcs1v15::SigningKey as RsaSigningKey;
+        use rsa::signature::{SignatureEncoding, Signer as _};
+        use rsa::RsaPrivateKey;
+        use sha2::{Digest, Sha256};
+        use x509_cert::der::asn1::{BitString, ObjectIdentifier, OctetString, UtcTime};
+        use x509_cert::der::pem::LineEnding;
+        use x509_cert::der::EncodePem;
+        use x509_cert::name::RdnSequence;
+        use x509_cert::serial_number::SerialNumber;
+        use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+        use x509_cert::time::{Time, Validity};
+        use x509_cert::{Certificate, TbsCertificate, Version};
+
+        let rsa_sk = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
+        let pub_der = rsa_sk.to_public_key().to_pkcs1_der().unwrap();
+        let alg = AlgorithmIdentifierOwned {
+            oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1"),
+            parameters: None,
+        };
+        let cert = Certificate {
+            tbs_certificate: TbsCertificate {
+                version: Version::V3,
+                serial_number: SerialNumber::from(1u8),
+                signature: alg.clone(),
+                issuer: RdnSequence::default(),
+                validity: Validity {
+                    not_before: Time::UtcTime(
+                        UtcTime::from_unix_duration(std::time::Duration::from_secs(1_700_000_000))
+                            .unwrap(),
+                    ),
+                    not_after: Time::UtcTime(
+                        UtcTime::from_unix_duration(std::time::Duration::from_secs(2_000_000_000))
+                            .unwrap(),
+                    ),
+                },
+                subject: RdnSequence::default(),
+                subject_public_key_info: SubjectPublicKeyInfoOwned {
+                    algorithm: alg.clone(),
+                    subject_public_key: BitString::from_bytes(pub_der.as_bytes()).unwrap(),
+                },
+                issuer_unique_id: None,
+                subject_unique_id: None,
+                extensions: None,
+            },
+            signature_algorithm: alg,
+            signature: BitString::from_bytes(OctetString::new(vec![0u8; 32]).unwrap().as_bytes())
+                .unwrap(),
+        };
+        let cert_pem = cert.to_pem(LineEnding::LF).unwrap();
+
+        let mut cfg = test_ed25519_config(3600);
+        cfg.public_issuer_url = "https://auth.example.com".into();
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+        let admin_tok = seed_superadmin_and_token(&state).await;
+
+        let create = client
+            .post(format!("{base}/admin/sso/providers"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({
+                "slug": "corp-saml",
+                "display_name": "Corp SAML",
+                "protocol": "saml",
+                "idp_entity_id": "https://idp.corp.example",
+                "idp_sso_url": "https://idp.corp.example/sso",
+                "idp_certificate_pem": cert_pem,
+                "email_domains": ["corp.example"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create.status(), 201);
+
+        // 1. Metadata XML
+        let meta_res = client
+            .get(format!("{base}/auth/saml/corp-saml/metadata"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(meta_res.status(), 200);
+        let meta_xml = meta_res.text().await.unwrap();
+        assert!(meta_xml.contains("https://auth.example.com/auth/saml/corp-saml/acs"));
+
+        // 2. SP-initiated Login
+        let login_res: Value = client
+            .get(format!("{base}/auth/saml/corp-saml/login"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let req_id = login_res["request_id"].as_str().unwrap();
+        assert!(login_res["authorization_url"]
+            .as_str()
+            .unwrap()
+            .contains("SAMLRequest="));
+
+        // 3. Build & sign real SAMLResponse with matching InResponseTo
+        let sp_entity = "https://auth.example.com/auth/saml/corp-saml/metadata";
+        let acs_url = "https://auth.example.com/auth/saml/corp-saml/acs";
+        let future = (Utc::now() + Duration::minutes(10)).to_rfc3339();
+        let assertion_id = "_saml_assert_e2e_1";
+        let unsigned_assertion = format!(
+            r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{assertion_id}" IssueInstant="2026-12-11T00:00:00Z" Version="2.0"><saml:Issuer>https://idp.corp.example</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">vp@corp.example</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData InResponseTo="{req_id}" NotOnOrAfter="{future}" Recipient="{acs_url}"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="2020-01-01T00:00:00Z" NotOnOrAfter="{future}"><saml:AudienceRestriction><saml:Audience>{sp_entity}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AttributeStatement><saml:Attribute Name="displayName"><saml:AttributeValue>VP Corp</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion>"#
+        );
+        let doc_a = roxmltree::Document::parse(&unsigned_assertion).unwrap();
+        let c14n_a = authnz_core::saml::exclusive_c14n(doc_a.root_element(), None, &[]);
+        let digest_b64 = STANDARD.encode(Sha256::digest(c14n_a.as_bytes()));
+        let signed_info = format!(
+            r##"<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"></ds:SignatureMethod><ds:Reference URI="#{assertion_id}"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"></ds:Transform><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod><ds:DigestValue>{digest_b64}</ds:DigestValue></ds:Reference></ds:SignedInfo>"##
+        );
+        let doc_si = roxmltree::Document::parse(&signed_info).unwrap();
+        let c14n_si = authnz_core::saml::exclusive_c14n(doc_si.root_element(), None, &[]);
+        let signer = RsaSigningKey::<Sha256>::new(rsa_sk);
+        let sig_b64 = STANDARD.encode(signer.sign(c14n_si.as_bytes()).to_vec());
+        let sig_block = format!(
+            r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue></ds:Signature>"#
+        );
+        let signed_assertion =
+            unsigned_assertion.replacen("</saml:Issuer>", &format!("</saml:Issuer>{sig_block}"), 1);
+        let saml_xml = format!(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" ID="_resp_e2e_1" Version="2.0" IssueInstant="2026-12-11T00:00:00Z" Destination="{acs_url}" InResponseTo="{req_id}"><saml:Issuer xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">https://idp.corp.example</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>{signed_assertion}</samlp:Response>"#
+        );
+        let saml_b64 = STANDARD.encode(&saml_xml);
+
+        let acs_ok = client
+            .post(format!("{base}/auth/saml/corp-saml/acs"))
+            .header("Accept", "application/json")
+            .form(&[("SAMLResponse", saml_b64.as_str()), ("RelayState", req_id)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(acs_ok.status(), 200);
+        let acs_body: Value = acs_ok.json().await.unwrap();
+        assert_eq!(acs_body["user"]["email"], json!("vp@corp.example"));
+        assert_eq!(acs_body["user"]["email_verified"], json!(true));
+        assert!(acs_body["access_token"].as_str().is_some());
+
+        // 4. Replay of the exact same signed SAMLResponse MUST fail with 401
+        let replay = client
+            .post(format!("{base}/auth/saml/corp-saml/acs"))
+            .header("Accept", "application/json")
+            .form(&[("SAMLResponse", saml_b64.as_str()), ("RelayState", req_id)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), 401);
     }
 }

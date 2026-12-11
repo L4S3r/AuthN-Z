@@ -4,8 +4,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use authnz_core::{
-    crypto_box::encrypt_secret, policy::DeclarativePolicyEngine, token::Ed25519KeyPair,
-    PasswordHasher,
+    crypto_box::encrypt_secret, policy::DeclarativePolicyEngine,
+    saml::validate_idp_certificate_pem, token::Ed25519KeyPair, PasswordHasher,
 };
 use authnz_server::{
     build_router,
@@ -16,7 +16,8 @@ use authnz_server::{
 };
 use authnz_store::{
     AuditQuery, CreateUserInput, EphemeralStore, IdentityStore, MemoryStore, PostgresStore,
-    ServiceClientRecord, SigningKeyRecord, UpdateUserInput, WebhookEndpointRecord,
+    ServiceClientRecord, SigningKeyRecord, SsoProviderRecord, UpdateUserInput,
+    WebhookEndpointRecord,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Utc;
@@ -113,6 +114,11 @@ enum Commands {
     Webhooks {
         #[command(subcommand)]
         action: WebhookCommands,
+    },
+    /// Manage dynamic OIDC & SAML 2.0 enterprise SSO providers
+    Sso {
+        #[command(subcommand)]
+        action: SsoCommands,
     },
 }
 
@@ -260,6 +266,48 @@ enum WebhookCommands {
     },
     /// List active webhook endpoints
     List,
+}
+
+#[derive(Subcommand)]
+enum SsoCommands {
+    /// Register or update a dynamic generic OIDC provider (Okta, Keycloak, Auth0, etc.)
+    AddOidc {
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        issuer_url: String,
+        #[arg(long)]
+        client_id: String,
+        #[arg(long)]
+        client_secret: Option<String>,
+        #[arg(long, default_value = "openid,email,profile")]
+        scopes: String,
+        #[arg(long, default_value = "")]
+        domains: String,
+    },
+    /// Register or update an enterprise SAML 2.0 Identity Provider
+    AddSaml {
+        #[arg(long)]
+        slug: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        idp_entity_id: Option<String>,
+        #[arg(long)]
+        idp_sso_url: String,
+        #[arg(long)]
+        idp_cert_file: String,
+        #[arg(long, default_value = "")]
+        domains: String,
+        #[arg(long)]
+        allow_idp_initiated: bool,
+    },
+    /// List configured dynamic OIDC and SAML 2.0 providers
+    List,
+    /// Delete a dynamic SSO provider by slug
+    Delete { slug: String },
 }
 
 #[tokio::main]
@@ -770,6 +818,122 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         })
                         .collect();
                     println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+            }
+        }
+        Commands::Sso { action } => {
+            let store = connect_store(&config).await?;
+            match action {
+                SsoCommands::AddOidc {
+                    slug,
+                    name,
+                    issuer_url,
+                    client_id,
+                    client_secret,
+                    scopes,
+                    domains,
+                } => {
+                    let encrypted = match client_secret.as_deref().filter(|s| !s.is_empty()) {
+                        Some(sec) => Some(encrypt_secret(sec, &config.key_encryption_key)?),
+                        None => None,
+                    };
+                    let scope_vec: Vec<String> = scopes
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let domain_vec: Vec<String> = domains
+                        .split(',')
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let now = Utc::now();
+                    let rec = store
+                        .upsert_sso_provider(SsoProviderRecord {
+                            id: Uuid::new_v4(),
+                            slug,
+                            display_name: name,
+                            protocol: "oidc".into(),
+                            workspace_id: None,
+                            email_domains: domain_vec,
+                            is_active: true,
+                            issuer_url: Some(issuer_url),
+                            client_id: Some(client_id),
+                            client_secret_encrypted: encrypted,
+                            scopes: scope_vec,
+                            authorization_endpoint: None,
+                            token_endpoint: None,
+                            userinfo_endpoint: None,
+                            jwks_uri: None,
+                            idp_entity_id: None,
+                            idp_sso_url: None,
+                            idp_certificate_pem: None,
+                            sp_entity_id: None,
+                            allow_idp_initiated: false,
+                            attribute_mapping: json!({}),
+                            created_at: now,
+                            updated_at: now,
+                        })
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&rec.to_public_json())?);
+                }
+                SsoCommands::AddSaml {
+                    slug,
+                    name,
+                    idp_entity_id,
+                    idp_sso_url,
+                    idp_cert_file,
+                    domains,
+                    allow_idp_initiated,
+                } => {
+                    let cert_pem = std::fs::read_to_string(&idp_cert_file)?;
+                    validate_idp_certificate_pem(&cert_pem)?;
+                    let domain_vec: Vec<String> = domains
+                        .split(',')
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let now = Utc::now();
+                    let rec = store
+                        .upsert_sso_provider(SsoProviderRecord {
+                            id: Uuid::new_v4(),
+                            slug,
+                            display_name: name,
+                            protocol: "saml".into(),
+                            workspace_id: None,
+                            email_domains: domain_vec,
+                            is_active: true,
+                            issuer_url: None,
+                            client_id: None,
+                            client_secret_encrypted: None,
+                            scopes: Vec::new(),
+                            authorization_endpoint: None,
+                            token_endpoint: None,
+                            userinfo_endpoint: None,
+                            jwks_uri: None,
+                            idp_entity_id,
+                            idp_sso_url: Some(idp_sso_url),
+                            idp_certificate_pem: Some(cert_pem),
+                            sp_entity_id: None,
+                            allow_idp_initiated,
+                            attribute_mapping: json!({}),
+                            created_at: now,
+                            updated_at: now,
+                        })
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&rec.to_public_json())?);
+                }
+                SsoCommands::List => {
+                    let providers = store.list_sso_providers(None, false).await?;
+                    let out: Vec<Value> = providers.iter().map(|p| p.to_public_json()).collect();
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                }
+                SsoCommands::Delete { slug } => {
+                    let deleted = store.delete_sso_provider(&slug).await?;
+                    if !deleted {
+                        return Err(format!("SSO provider '{slug}' not found.").into());
+                    }
+                    println!("Deleted SSO provider '{slug}'.");
                 }
             }
         }

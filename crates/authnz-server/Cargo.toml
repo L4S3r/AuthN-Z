@@ -34,3 +34,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+roxmltree.workspace = true
+rsa.workspace = true
+x509-cert.workspace = true

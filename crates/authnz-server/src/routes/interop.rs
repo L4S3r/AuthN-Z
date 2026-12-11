@@ -8,20 +8,20 @@
 //! - `GET/POST /admin/service-clients`, `GET/POST /admin/webhooks`, `GET /admin/keys`, `POST /admin/keys/rotate` (superadmin provisioning)
 //! - `GET /openapi.json` & `GET /docs` (OpenAPI schema & interactive Swagger UI)
 
-use authnz_store::{ServiceClientRecord, WebhookEndpointRecord};
+use authnz_store::{NewAuditEvent, ServiceClientRecord, WebhookEndpointRecord};
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{Path, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Utc;
 use rand::RngCore;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -40,6 +40,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/.well-known/openid-configuration",
             get(openid_configuration),
         )
+        .route("/oauth/token", post(oauth_token))
         .route("/oauth/introspect", post(token_introspect))
         .route("/authz/forward", get(forward_auth))
         .route("/authz/check", post(authz_check))
@@ -47,6 +48,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/admin/service-clients",
             get(list_service_clients).post(create_service_client),
+        )
+        .route(
+            "/admin/service-clients/{client_id}",
+            delete(delete_service_client),
         )
         .route("/admin/webhooks", get(list_webhooks).post(create_webhook))
         .route("/admin/keys", get(list_signing_keys))
@@ -71,11 +76,13 @@ async fn openid_configuration(State(state): State<Arc<AppState>>) -> Json<Value>
     Json(json!({
         "issuer": issuer,
         "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
+        "token_endpoint": format!("{issuer}/oauth/token"),
         "introspection_endpoint": format!("{issuer}/oauth/introspect"),
         "authorization_endpoint": format!("{issuer}/auth/oauth/google/login"),
         "id_token_signing_alg_values_supported": ["EdDSA", "HS256"],
         "subject_types_supported": ["public"],
         "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
     }))
 }
@@ -223,8 +230,20 @@ async fn token_introspect(
             return Ok(Json(json!({ "active": false })));
         }
     }
+    if claims.extra.get("token_use").and_then(Value::as_str) == Some("m2m") {
+        if let Some(cid) = claims.extra.get("client_id").and_then(Value::as_str) {
+            let active_client = state
+                .store
+                .get_service_client(cid)
+                .await?
+                .is_some_and(|c| c.is_active);
+            if !active_client {
+                return Ok(Json(json!({ "active": false })));
+            }
+        }
+    }
 
-    Ok(Json(json!({
+    let mut resp = json!({
         "active": true,
         "sub": claims.sub,
         "jti": claims.jti,
@@ -234,7 +253,258 @@ async fn token_introspect(
         "family_id": claims.family_id,
         "roles": claims.extra.get("roles").cloned().unwrap_or_else(|| json!([])),
         "workspace_id": claims.extra.get("workspace_id").cloned().unwrap_or(Value::Null),
-    })))
+    });
+    if let Some(cid) = claims.extra.get("client_id") {
+        resp["client_id"] = cid.clone();
+    }
+    if let Some(scope) = claims.extra.get("scope") {
+        resp["scope"] = scope.clone();
+    }
+    if let Some(tu) = claims.extra.get("token_use") {
+        resp["token_use"] = tu.clone();
+    }
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OAuthTokenRequest {
+    #[serde(default)]
+    grant_type: String,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    audience: Option<String>,
+}
+
+fn oauth_token_error(status: StatusCode, error: &str, description: &str) -> Response {
+    let mut resp = (
+        status,
+        Json(json!({
+            "error": error,
+            "error_description": description,
+            "code": error.to_uppercase(),
+        })),
+    )
+        .into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Basic"));
+    }
+    resp
+}
+
+fn parse_oauth_token_body(
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> std::result::Result<OAuthTokenRequest, String> {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if ct.contains("application/x-www-form-urlencoded") {
+        let mut req = OAuthTokenRequest::default();
+        let s = std::str::from_utf8(body).map_err(|_| "Invalid UTF-8 form body.".to_string())?;
+        for pair in s.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let key = percent_encoding::percent_decode_str(&k.replace('+', " "))
+                    .decode_utf8_lossy()
+                    .to_string();
+                let val = percent_encoding::percent_decode_str(&v.replace('+', " "))
+                    .decode_utf8_lossy()
+                    .to_string();
+                match key.as_str() {
+                    "grant_type" => req.grant_type = val,
+                    "client_id" => req.client_id = Some(val),
+                    "client_secret" => req.client_secret = Some(val),
+                    "scope" => req.scope = Some(val),
+                    "audience" => req.audience = Some(val),
+                    _ => {}
+                }
+            }
+        }
+        return Ok(req);
+    }
+
+    serde_json::from_slice::<OAuthTokenRequest>(body)
+        .map_err(|e| format!("Invalid OAuth token JSON payload: {e}"))
+}
+
+/// RFC 6749 §4.4 / OAuth 2.1 `client_credentials` M2M token endpoint (`POST /oauth/token`).
+async fn oauth_token(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let req = match parse_oauth_token_body(&headers, &body) {
+        Ok(r) => r,
+        Err(msg) => {
+            return Ok(oauth_token_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                &msg,
+            ))
+        }
+    };
+
+    if req.grant_type.trim() != "client_credentials" {
+        return Ok(oauth_token_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported_grant_type",
+            "Only 'client_credentials' grant_type is supported on /oauth/token.",
+        ));
+    }
+
+    let basic = parse_basic_auth(&headers);
+    let Some((client_id, client_secret)) = (match (
+        basic,
+        req.client_id.as_deref(),
+        req.client_secret.as_deref(),
+    ) {
+        (Some((id, sec)), _, _) => Some((id, sec)),
+        (None, Some(id), Some(sec)) => Some((id.to_string(), sec.to_string())),
+        _ => None,
+    }) else {
+        return Ok(oauth_token_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "Client authentication required (HTTP Basic or client_id/client_secret).",
+        ));
+    };
+
+    let Some(client) = state.store.get_service_client(&client_id).await? else {
+        return Ok(oauth_token_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "Invalid client credentials.",
+        ));
+    };
+
+    if !client.is_active
+        || !state
+            .verify_password_blocking(client_secret, client.client_secret_hash)
+            .await
+    {
+        return Ok(oauth_token_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "Invalid client credentials.",
+        ));
+    }
+
+    // Strict scope attenuation: every requested scope must be allowed by the service client
+    let has_wildcard = client.scopes.iter().any(|s| s == "*");
+    let granted_scopes: Vec<String> = match req
+        .scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let requested: Vec<String> = raw
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            for s in &requested {
+                if !has_wildcard && !client.scopes.iter().any(|allowed| allowed == s) {
+                    return Ok(oauth_token_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_scope",
+                        &format!(
+                            "Client '{}' is not permitted to request scope '{s}'.",
+                            client.client_id
+                        ),
+                    ));
+                }
+            }
+            requested
+        }
+        None => client.scopes.clone(),
+    };
+
+    let scope_str = granted_scopes.join(" ");
+    let ttl_secs = state.config.m2m_token_expire_seconds.max(60);
+    let subject = format!("client:{}", client.client_id);
+
+    let mut extra = Map::new();
+    extra.insert("token_use".into(), json!("m2m"));
+    extra.insert("client_id".into(), json!(client.client_id));
+    extra.insert("scope".into(), json!(scope_str));
+    extra.insert("scopes".into(), json!(granted_scopes));
+    extra.insert("roles".into(), json!(["service"]));
+    extra.insert(
+        "iss".into(),
+        json!(state.config.public_issuer_url.trim_end_matches('/')),
+    );
+    if let Some(aud) = req
+        .audience
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        extra.insert("aud".into(), json!(aud));
+    }
+
+    let access_token =
+        state
+            .jwt
+            .read()
+            .await
+            .create_access_token(&subject, Some(extra), ttl_secs)?;
+
+    let _ = state
+        .store
+        .record_audit(NewAuditEvent {
+            workspace_id: None,
+            event_type: "M2M_TOKEN_ISSUED".into(),
+            severity: "INFO".into(),
+            subject_id: Some(subject),
+            action: Some("oauth_token".into()),
+            resource: Some("oauth/token".into()),
+            reason: None,
+            ip_address: None,
+            user_agent: None,
+            metadata: json!({
+                "client_id": client.client_id,
+                "scopes": granted_scopes,
+                "expires_in": ttl_secs,
+            }),
+        })
+        .await;
+
+    crate::webhooks::emit_event(
+        &state,
+        "client.token_issued",
+        json!({
+            "client_id": client.client_id,
+            "scopes": granted_scopes,
+            "expires_in": ttl_secs,
+        }),
+    )
+    .await;
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": ttl_secs,
+            "scope": scope_str,
+        })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    Ok(resp)
 }
 
 /// Forward-Auth endpoint for Nginx `auth_request`, Traefik ForwardAuth, Caddy `forward_auth`, and Envoy.
@@ -507,6 +777,27 @@ async fn create_service_client(
         })),
     )
         .into_response())
+}
+
+async fn delete_service_client(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    Path(client_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !state.has_global_role(&principal.user, "superadmin").await {
+        return Err(ApiError::forbidden("Superadmin role required."));
+    }
+    let deleted = state.store.delete_service_client(&client_id).await?;
+    if !deleted {
+        return Err(ApiError::not_found(format!(
+            "Service client '{client_id}' not found."
+        )));
+    }
+    Ok(Json(json!({
+        "status": "SUCCESS",
+        "deleted": true,
+        "client_id": client_id,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

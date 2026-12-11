@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::models::{
     AuditLogRecord, AuditQuery, CreateUserInput, DbStats, NewAuditEvent, OtpVerifyOutcome,
-    PasswordResetRecord, ServiceClientRecord, SigningKeyRecord, TrustedDeviceRecord,
-    UpdateUserInput, UserIdentityRecord, UserRecord, VerificationTokenRecord,
+    PasswordResetRecord, ServiceClientRecord, SigningKeyRecord, SsoProviderRecord,
+    TrustedDeviceRecord, UpdateUserInput, UserIdentityRecord, UserRecord, VerificationTokenRecord,
     WebAuthnCredentialRecord, WebhookEndpointRecord, WebhookOutboxRecord, WorkspaceMemberRecord,
     WorkspaceRecord,
 };
@@ -139,6 +139,34 @@ fn row_to_webauthn_credential(row: &sqlx::postgres::PgRow) -> WebAuthnCredential
         attestation_format: row.get("attestation_format"),
         created_at: row.get("created_at"),
         last_used_at: row.get("last_used_at"),
+    }
+}
+
+fn row_to_sso_provider(row: &sqlx::postgres::PgRow) -> SsoProviderRecord {
+    SsoProviderRecord {
+        id: row.get("id"),
+        slug: row.get("slug"),
+        display_name: row.get("display_name"),
+        protocol: row.get("protocol"),
+        workspace_id: row.get("workspace_id"),
+        email_domains: parse_string_vec(row.get("email_domains")),
+        is_active: row.get("is_active"),
+        issuer_url: row.get("issuer_url"),
+        client_id: row.get("client_id"),
+        client_secret_encrypted: row.get("client_secret_encrypted"),
+        scopes: parse_string_vec(row.get("scopes")),
+        authorization_endpoint: row.get("authorization_endpoint"),
+        token_endpoint: row.get("token_endpoint"),
+        userinfo_endpoint: row.get("userinfo_endpoint"),
+        jwks_uri: row.get("jwks_uri"),
+        idp_entity_id: row.get("idp_entity_id"),
+        idp_sso_url: row.get("idp_sso_url"),
+        idp_certificate_pem: row.get("idp_certificate_pem"),
+        sp_entity_id: row.get("sp_entity_id"),
+        allow_idp_initiated: row.get("allow_idp_initiated"),
+        attribute_mapping: row.get("attribute_mapping"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
     }
 }
 
@@ -1503,6 +1531,160 @@ impl IdentityStore for PostgresStore {
                 created_at: r.get("created_at"),
             })
             .collect())
+    }
+
+    async fn delete_service_client(&self, client_id: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM service_clients WHERE client_id = $1")
+            .bind(client_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn upsert_sso_provider(&self, record: SsoProviderRecord) -> Result<SsoProviderRecord> {
+        let clean_slug = record.slug.trim().to_lowercase();
+        let clean_proto = record.protocol.trim().to_lowercase();
+        let domains: Vec<String> = record
+            .email_domains
+            .into_iter()
+            .map(|d| d.trim().to_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        let domains_json = Value::from(domains);
+        let scopes_json = Value::from(record.scopes);
+
+        let row = sqlx::query(
+            "INSERT INTO sso_providers \
+               (id, slug, display_name, protocol, workspace_id, email_domains, is_active, \
+                issuer_url, client_id, client_secret_encrypted, scopes, \
+                authorization_endpoint, token_endpoint, userinfo_endpoint, jwks_uri, \
+                idp_entity_id, idp_sso_url, idp_certificate_pem, sp_entity_id, allow_idp_initiated, \
+                attribute_mapping, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, NOW()) \
+             ON CONFLICT (slug) DO UPDATE SET \
+               display_name = EXCLUDED.display_name, \
+               protocol = EXCLUDED.protocol, \
+               workspace_id = EXCLUDED.workspace_id, \
+               email_domains = EXCLUDED.email_domains, \
+               is_active = EXCLUDED.is_active, \
+               issuer_url = EXCLUDED.issuer_url, \
+               client_id = EXCLUDED.client_id, \
+               client_secret_encrypted = COALESCE(EXCLUDED.client_secret_encrypted, sso_providers.client_secret_encrypted), \
+               scopes = EXCLUDED.scopes, \
+               authorization_endpoint = EXCLUDED.authorization_endpoint, \
+               token_endpoint = EXCLUDED.token_endpoint, \
+               userinfo_endpoint = EXCLUDED.userinfo_endpoint, \
+               jwks_uri = EXCLUDED.jwks_uri, \
+               idp_entity_id = EXCLUDED.idp_entity_id, \
+               idp_sso_url = EXCLUDED.idp_sso_url, \
+               idp_certificate_pem = COALESCE(EXCLUDED.idp_certificate_pem, sso_providers.idp_certificate_pem), \
+               sp_entity_id = EXCLUDED.sp_entity_id, \
+               allow_idp_initiated = EXCLUDED.allow_idp_initiated, \
+               attribute_mapping = EXCLUDED.attribute_mapping, \
+               updated_at = NOW() \
+             RETURNING id, slug, display_name, protocol, workspace_id, email_domains, is_active, \
+                       issuer_url, client_id, client_secret_encrypted, scopes, \
+                       authorization_endpoint, token_endpoint, userinfo_endpoint, jwks_uri, \
+                       idp_entity_id, idp_sso_url, idp_certificate_pem, sp_entity_id, allow_idp_initiated, \
+                       attribute_mapping, created_at, updated_at",
+        )
+        .bind(record.id)
+        .bind(&clean_slug)
+        .bind(&record.display_name)
+        .bind(&clean_proto)
+        .bind(record.workspace_id)
+        .bind(&domains_json)
+        .bind(record.is_active)
+        .bind(&record.issuer_url)
+        .bind(&record.client_id)
+        .bind(&record.client_secret_encrypted)
+        .bind(&scopes_json)
+        .bind(&record.authorization_endpoint)
+        .bind(&record.token_endpoint)
+        .bind(&record.userinfo_endpoint)
+        .bind(&record.jwks_uri)
+        .bind(&record.idp_entity_id)
+        .bind(&record.idp_sso_url)
+        .bind(&record.idp_certificate_pem)
+        .bind(&record.sp_entity_id)
+        .bind(record.allow_idp_initiated)
+        .bind(&record.attribute_mapping)
+        .bind(record.created_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(row_to_sso_provider(&row))
+    }
+
+    async fn get_sso_provider(&self, slug: &str) -> Result<Option<SsoProviderRecord>> {
+        let clean = slug.trim().to_lowercase();
+        let row = sqlx::query(
+            "SELECT id, slug, display_name, protocol, workspace_id, email_domains, is_active, \
+                    issuer_url, client_id, client_secret_encrypted, scopes, \
+                    authorization_endpoint, token_endpoint, userinfo_endpoint, jwks_uri, \
+                    idp_entity_id, idp_sso_url, idp_certificate_pem, sp_entity_id, allow_idp_initiated, \
+                    attribute_mapping, created_at, updated_at \
+             FROM sso_providers WHERE slug = $1",
+        )
+        .bind(&clean)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(row.as_ref().map(row_to_sso_provider))
+    }
+
+    async fn list_sso_providers(
+        &self,
+        protocol: Option<&str>,
+        active_only: bool,
+    ) -> Result<Vec<SsoProviderRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, slug, display_name, protocol, workspace_id, email_domains, is_active, \
+                    issuer_url, client_id, client_secret_encrypted, scopes, \
+                    authorization_endpoint, token_endpoint, userinfo_endpoint, jwks_uri, \
+                    idp_entity_id, idp_sso_url, idp_certificate_pem, sp_entity_id, allow_idp_initiated, \
+                    attribute_mapping, created_at, updated_at \
+             FROM sso_providers ORDER BY slug ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        let proto_clean = protocol.map(|p| p.trim().to_lowercase());
+        Ok(rows
+            .iter()
+            .map(row_to_sso_provider)
+            .filter(|p| !active_only || p.is_active)
+            .filter(|p| proto_clean.as_deref().is_none_or(|pr| p.protocol == pr))
+            .collect())
+    }
+
+    async fn find_sso_providers_by_domain(&self, domain: &str) -> Result<Vec<SsoProviderRecord>> {
+        let clean = domain.trim().to_lowercase();
+        let needle = Value::Array(vec![Value::String(clean)]);
+        let rows = sqlx::query(
+            "SELECT id, slug, display_name, protocol, workspace_id, email_domains, is_active, \
+                    issuer_url, client_id, client_secret_encrypted, scopes, \
+                    authorization_endpoint, token_endpoint, userinfo_endpoint, jwks_uri, \
+                    idp_entity_id, idp_sso_url, idp_certificate_pem, sp_entity_id, allow_idp_initiated, \
+                    attribute_mapping, created_at, updated_at \
+             FROM sso_providers WHERE is_active = TRUE AND email_domains @> $1 ORDER BY slug ASC",
+        )
+        .bind(&needle)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows.iter().map(row_to_sso_provider).collect())
+    }
+
+    async fn delete_sso_provider(&self, slug: &str) -> Result<bool> {
+        let clean = slug.trim().to_lowercase();
+        let res = sqlx::query("DELETE FROM sso_providers WHERE slug = $1")
+            .bind(&clean)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn create_webhook_endpoint(

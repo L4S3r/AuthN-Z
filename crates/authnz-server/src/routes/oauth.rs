@@ -1,4 +1,5 @@
-use authnz_store::{CreateUserInput, NewAuditEvent, UpdateUserInput};
+use authnz_core::{crypto_box::decrypt_secret, token::verify_oidc_id_token};
+use authnz_store::{CreateUserInput, NewAuditEvent, SsoProviderRecord, UpdateUserInput};
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -7,7 +8,7 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use rand::{rngs::OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -77,8 +78,14 @@ pub(crate) fn random_state() -> String {
     URL_SAFE_NO_PAD.encode(raw)
 }
 
+const RFC3986_QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
 fn pct(s: &str) -> String {
-    utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
+    utf8_percent_encode(s, RFC3986_QUERY_ENCODE_SET).to_string()
 }
 
 pub(crate) fn resolve_target_origin(state: &AppState, candidate: Option<&str>) -> String {
@@ -96,12 +103,121 @@ pub(crate) fn resolve_target_origin(state: &AppState, candidate: Option<&str>) -
     state.config.frontend_url.trim_end_matches('/').to_string()
 }
 
-pub(crate) fn build_provider_auth_url(
+pub(crate) async fn all_configured_oauth_providers(state: &AppState) -> Vec<String> {
+    let mut out = configured_providers(state);
+    if let Ok(dynamic) = state.store.list_sso_providers(Some("oidc"), true).await {
+        for p in dynamic {
+            if !out.iter().any(|existing| existing == &p.slug) {
+                out.push(p.slug);
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedOidcEndpoints {
+    authorization_endpoint: String,
+    token_endpoint: String,
+    userinfo_endpoint: Option<String>,
+    jwks_uri: Option<String>,
+    issuer: Option<String>,
+}
+
+async fn resolve_oidc_endpoints(
+    state: &AppState,
+    provider: &SsoProviderRecord,
+) -> Result<ResolvedOidcEndpoints, ApiError> {
+    let mut auth_ep = provider.authorization_endpoint.clone();
+    let mut token_ep = provider.token_endpoint.clone();
+    let mut userinfo_ep = provider.userinfo_endpoint.clone();
+    let mut jwks_uri = provider.jwks_uri.clone();
+    let mut issuer = provider.issuer_url.clone();
+
+    if (auth_ep.is_none() || token_ep.is_none() || jwks_uri.is_none())
+        && provider
+            .issuer_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        let cache_key = format!("oidc_disc:{}", provider.slug);
+        let disc: Value = if let Some(cached) = state.cache.get_json(&cache_key).await {
+            cached
+        } else {
+            let iss = provider
+                .issuer_url
+                .as_deref()
+                .unwrap_or("")
+                .trim_end_matches('/');
+            let disc_url = format!("{iss}/.well-known/openid-configuration");
+            let fetched: Value = state
+                .http_client
+                .get(&disc_url)
+                .send()
+                .await
+                .map_err(|e| ApiError::bad_request(format!("OIDC discovery request failed: {e}")))?
+                .json()
+                .await
+                .map_err(|e| ApiError::bad_request(format!("Invalid OIDC discovery JSON: {e}")))?;
+            state.cache.set_json(&cache_key, &fetched, 300).await;
+            fetched
+        };
+
+        if auth_ep.is_none() {
+            auth_ep = disc
+                .get("authorization_endpoint")
+                .and_then(Value::as_str)
+                .map(String::from);
+        }
+        if token_ep.is_none() {
+            token_ep = disc
+                .get("token_endpoint")
+                .and_then(Value::as_str)
+                .map(String::from);
+        }
+        if userinfo_ep.is_none() {
+            userinfo_ep = disc
+                .get("userinfo_endpoint")
+                .and_then(Value::as_str)
+                .map(String::from);
+        }
+        if jwks_uri.is_none() {
+            jwks_uri = disc
+                .get("jwks_uri")
+                .and_then(Value::as_str)
+                .map(String::from);
+        }
+        if issuer.is_none() {
+            issuer = disc.get("issuer").and_then(Value::as_str).map(String::from);
+        }
+    }
+
+    Ok(ResolvedOidcEndpoints {
+        authorization_endpoint: auth_ep.ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "OIDC provider '{}' is missing authorization_endpoint.",
+                provider.slug
+            ))
+        })?,
+        token_endpoint: token_ep.ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "OIDC provider '{}' is missing token_endpoint.",
+                provider.slug
+            ))
+        })?,
+        userinfo_endpoint: userinfo_ep,
+        jwks_uri,
+        issuer,
+    })
+}
+
+pub(crate) async fn build_provider_auth_url(
     state: &AppState,
     prov: &str,
     redirect_uri: &str,
     oauth_state: &str,
     challenge: &str,
+    nonce: Option<&str>,
 ) -> Result<String, ApiError> {
     match prov {
         "google" => {
@@ -126,16 +242,76 @@ pub(crate) fn build_provider_auth_url(
                 pct(cid), pct(redirect_uri), pct(oauth_state), pct(challenge)
             ))
         }
-        _ => Err(ApiError::not_found(format!(
-            "OAuth provider '{prov}' not found."
-        ))),
+        other => {
+            let Some(rec) = state.store.get_sso_provider(other).await? else {
+                return Err(ApiError::not_found(format!(
+                    "OAuth provider '{other}' not found."
+                )));
+            };
+            if !rec.is_active || rec.protocol != "oidc" {
+                return Err(ApiError::not_found(format!(
+                    "OIDC provider '{other}' is not active."
+                )));
+            }
+            let cid = rec.client_id.as_deref().ok_or_else(|| {
+                ApiError::bad_request(format!("OIDC provider '{other}' missing client_id."))
+            })?;
+            let eps = resolve_oidc_endpoints(state, &rec).await?;
+            let scope_str = if rec.scopes.is_empty() {
+                "openid email profile".to_string()
+            } else {
+                rec.scopes.join(" ")
+            };
+            let sep = if eps.authorization_endpoint.contains('?') {
+                '&'
+            } else {
+                '?'
+            };
+            let mut url = format!(
+                "{}{}client_id={}&response_type=code&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+                eps.authorization_endpoint,
+                sep,
+                pct(cid),
+                pct(redirect_uri),
+                pct(&scope_str),
+                pct(oauth_state),
+                pct(challenge)
+            );
+            if let Some(n) = nonce.filter(|s| !s.is_empty()) {
+                url.push_str(&format!("&nonce={}", pct(n)));
+            }
+            Ok(url)
+        }
     }
 }
 
 async fn list_providers(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let available = all_configured_oauth_providers(&state).await;
+    let sso_list: Vec<Value> = state
+        .store
+        .list_sso_providers(None, true)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            let login_path = if p.protocol == "saml" {
+                format!("/auth/saml/{}/login", p.slug)
+            } else {
+                format!("/auth/oauth/{}/login", p.slug)
+            };
+            json!({
+                "slug": p.slug,
+                "display_name": p.display_name,
+                "protocol": p.protocol,
+                "email_domains": p.email_domains,
+                "login_path": login_path,
+            })
+        })
+        .collect();
     Json(json!({
         "status": "SUCCESS",
-        "available_providers": configured_providers(&state),
+        "available_providers": available,
+        "sso_providers": sso_list,
     }))
 }
 
@@ -146,7 +322,7 @@ async fn oauth_login(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let prov = provider.trim().to_lowercase();
-    let available = configured_providers(&state);
+    let available = all_configured_oauth_providers(&state).await;
     if !available.iter().any(|p| p == &prov) {
         return Err(ApiError::not_found(format!(
             "OAuth provider '{prov}' is not configured on this server."
@@ -155,6 +331,7 @@ async fn oauth_login(
 
     let (verifier, challenge) = generate_pkce();
     let oauth_state = random_state();
+    let nonce = random_state();
     let redirect_uri = q.redirect_uri.unwrap_or_else(|| {
         format!(
             "{}/api/v1/auth/oauth/{prov}/callback",
@@ -171,6 +348,7 @@ async fn oauth_login(
             &json!({
                 "provider": prov,
                 "code_verifier": verifier,
+                "nonce": nonce,
                 "redirect_uri": redirect_uri,
                 "target_app_url": target_app_url,
             }),
@@ -178,7 +356,15 @@ async fn oauth_login(
         )
         .await;
 
-    let auth_url = build_provider_auth_url(&state, &prov, &redirect_uri, &oauth_state, &challenge)?;
+    let auth_url = build_provider_auth_url(
+        &state,
+        &prov,
+        &redirect_uri,
+        &oauth_state,
+        &challenge,
+        Some(&nonce),
+    )
+    .await?;
 
     Ok(Json(json!({
         "status": "SUCCESS",
@@ -194,6 +380,7 @@ pub(crate) async fn exchange_provider_code(
     code: &str,
     redirect_uri: &str,
     code_verifier: Option<&str>,
+    expected_nonce: Option<&str>,
 ) -> Result<Value, ApiError> {
     let client = &state.http_client;
     match provider {
@@ -386,13 +573,174 @@ pub(crate) async fn exchange_provider_code(
                 "picture": Value::Null,
             }))
         }
-        other => Err(ApiError::not_found(format!(
-            "OAuth provider '{other}' not configured."
-        ))),
+        other => {
+            let Some(rec) = state.store.get_sso_provider(other).await? else {
+                return Err(ApiError::not_found(format!(
+                    "OAuth provider '{other}' not configured."
+                )));
+            };
+            if !rec.is_active || rec.protocol != "oidc" {
+                return Err(ApiError::not_found(format!(
+                    "OIDC provider '{other}' is not active."
+                )));
+            }
+            exchange_generic_oidc_code(
+                state,
+                &rec,
+                code,
+                redirect_uri,
+                code_verifier,
+                expected_nonce,
+            )
+            .await
+        }
     }
 }
 
-async fn provision_and_issue(
+async fn exchange_generic_oidc_code(
+    state: &AppState,
+    rec: &SsoProviderRecord,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: Option<&str>,
+    expected_nonce: Option<&str>,
+) -> Result<Value, ApiError> {
+    let cid = rec.client_id.as_deref().ok_or_else(|| {
+        ApiError::bad_request(format!("OIDC provider '{}' missing client_id.", rec.slug))
+    })?;
+    let eps = resolve_oidc_endpoints(state, rec).await?;
+
+    let mut form: Vec<(&str, String)> = vec![
+        ("grant_type", "authorization_code".to_string()),
+        ("code", code.to_string()),
+        ("client_id", cid.to_string()),
+        ("redirect_uri", redirect_uri.to_string()),
+    ];
+    if let Some(ref enc_sec) = rec.client_secret_encrypted {
+        let plain_sec = decrypt_secret(enc_sec, &state.config.key_encryption_key).map_err(|e| {
+            ApiError::bad_request(format!("Failed to decrypt OIDC client secret: {e}"))
+        })?;
+        form.push(("client_secret", plain_sec));
+    }
+    if let Some(v) = code_verifier.filter(|s| !s.is_empty()) {
+        form.push(("code_verifier", v.to_string()));
+    }
+
+    let tok_res = state
+        .http_client
+        .post(&eps.token_endpoint)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("OIDC token exchange failed: {e}")))?;
+    if !tok_res.status().is_success() {
+        let status = tok_res.status();
+        let err_txt = tok_res.text().await.unwrap_or_default();
+        return Err(ApiError::bad_request(format!(
+            "OIDC token endpoint returned HTTP {status}: {err_txt}"
+        )));
+    }
+    let tok_json: Value = tok_res
+        .json()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("Invalid OIDC token response JSON: {e}")))?;
+
+    let mut merged_claims = Map::new();
+
+    // 1. Cryptographically verify `id_token` against remote JWKS when present
+    if let Some(id_token) = tok_json.get("id_token").and_then(Value::as_str) {
+        let jwks_url = eps.jwks_uri.as_deref().ok_or_else(|| {
+            ApiError::bad_request(format!(
+                "OIDC provider '{}' returned id_token but has no jwks_uri configured.",
+                rec.slug
+            ))
+        })?;
+        let jwks_cache_key = format!("oidc_jwks:{}", rec.slug);
+        let jwks_val: Value = if let Some(cached) = state.cache.get_json(&jwks_cache_key).await {
+            cached
+        } else {
+            let fetched: Value = state
+                .http_client
+                .get(jwks_url)
+                .send()
+                .await
+                .map_err(|e| ApiError::bad_request(format!("Failed to fetch OIDC JWKS: {e}")))?
+                .json()
+                .await
+                .map_err(|e| ApiError::bad_request(format!("Invalid OIDC JWKS JSON: {e}")))?;
+            state.cache.set_json(&jwks_cache_key, &fetched, 300).await;
+            fetched
+        };
+
+        let verified_claims = verify_oidc_id_token(
+            id_token,
+            &jwks_val,
+            eps.issuer.as_deref(),
+            cid,
+            expected_nonce,
+        )
+        .map_err(|e| ApiError::unauthorized(format!("OIDC id_token verification failed: {e}")))?;
+
+        if let Some(obj) = verified_claims.as_object() {
+            for (k, v) in obj {
+                merged_claims.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    // 2. Fetch `userinfo_endpoint` when access_token is present (fills missing profile/email claims)
+    if let (Some(at), Some(ui_url)) = (
+        tok_json.get("access_token").and_then(Value::as_str),
+        eps.userinfo_endpoint.as_deref(),
+    ) {
+        if let Ok(resp) = state.http_client.get(ui_url).bearer_auth(at).send().await {
+            if resp.status().is_success() {
+                if let Ok(Value::Object(ui_map)) = resp.json::<Value>().await {
+                    for (k, v) in ui_map {
+                        merged_claims.entry(k).or_insert(v);
+                    }
+                }
+            }
+        }
+    }
+
+    let claims_val = Value::Object(merged_claims);
+    let mapping = rec.attribute_mapping.as_object();
+    let claim_str = |logical: &str, fallback_keys: &[&str]| -> Option<String> {
+        if let Some(mapped_key) = mapping.and_then(|m| m.get(logical)).and_then(Value::as_str) {
+            if let Some(val) = claims_val.get(mapped_key).and_then(Value::as_str) {
+                if !val.trim().is_empty() {
+                    return Some(val.trim().to_string());
+                }
+            }
+        }
+        for key in fallback_keys {
+            if let Some(val) = claims_val.get(*key).and_then(Value::as_str) {
+                if !val.trim().is_empty() {
+                    return Some(val.trim().to_string());
+                }
+            }
+        }
+        None
+    };
+
+    let sub = claim_str("sub", &["sub", "id"]).ok_or_else(|| {
+        ApiError::bad_request("OIDC provider response did not include a 'sub' claim.")
+    })?;
+    let email = claim_str("email", &["email", "preferred_username", "upn"]);
+    let name = claim_str("name", &["name", "given_name", "preferred_username"]);
+    let picture = claim_str("picture", &["picture", "avatar_url"]);
+
+    Ok(json!({
+        "provider": rec.slug,
+        "provider_user_id": sub,
+        "email": email,
+        "name": name,
+        "picture": picture,
+    }))
+}
+
+pub(crate) async fn provision_and_issue(
     state: &Arc<AppState>,
     profile: Value,
     client_ip: &str,
@@ -676,12 +1024,21 @@ async fn oauth_callback(
         .and_then(Value::as_str)
         .unwrap_or("");
     let verifier = saved.get("code_verifier").and_then(Value::as_str);
+    let expected_nonce = saved.get("nonce").and_then(Value::as_str);
     let target_app = saved
         .get("target_app_url")
         .and_then(Value::as_str)
         .unwrap_or(&state.config.frontend_url);
 
-    let profile = exchange_provider_code(&state, &prov, &q.code, redirect_uri, verifier).await?;
+    let profile = exchange_provider_code(
+        &state,
+        &prov,
+        &q.code,
+        redirect_uri,
+        verifier,
+        expected_nonce,
+    )
+    .await?;
     let client_ip = client_ip_from_headers(&headers);
 
     if saved.get("mode").and_then(Value::as_str) == Some("link") {
@@ -745,6 +1102,7 @@ async fn oauth_exchange(
         &req.code,
         &redirect_uri,
         req.code_verifier.as_deref(),
+        None,
     )
     .await?;
     let client_ip = client_ip_from_headers(&headers);

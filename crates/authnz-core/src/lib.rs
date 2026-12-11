@@ -18,6 +18,7 @@ pub mod mfa;
 pub mod password;
 pub mod policy;
 pub mod route_policy;
+pub mod saml;
 pub mod token;
 pub mod webauthn_compat;
 pub mod webhook;

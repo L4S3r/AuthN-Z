@@ -388,3 +388,67 @@ impl WebAuthnCredentialRecord {
         })
     }
 }
+
+/// Runtime-configurable generic OIDC or SAML 2.0 enterprise SSO provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SsoProviderRecord {
+    pub id: Uuid,
+    pub slug: String,
+    pub display_name: String,
+    pub protocol: String, // "oidc" | "saml"
+    pub workspace_id: Option<Uuid>,
+    pub email_domains: Vec<String>,
+    pub is_active: bool,
+
+    // OIDC fields
+    pub issuer_url: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret_encrypted: Option<String>,
+    pub scopes: Vec<String>,
+    pub authorization_endpoint: Option<String>,
+    pub token_endpoint: Option<String>,
+    pub userinfo_endpoint: Option<String>,
+    pub jwks_uri: Option<String>,
+
+    // SAML 2.0 fields
+    pub idp_entity_id: Option<String>,
+    pub idp_sso_url: Option<String>,
+    pub idp_certificate_pem: Option<String>,
+    pub sp_entity_id: Option<String>,
+    pub allow_idp_initiated: bool,
+
+    pub attribute_mapping: Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl SsoProviderRecord {
+    /// Public/admin representation — NEVER exposes encrypted or plaintext client secrets.
+    pub fn to_public_json(&self) -> Value {
+        serde_json::json!({
+            "id": self.id.to_string(),
+            "slug": self.slug,
+            "display_name": self.display_name,
+            "protocol": self.protocol,
+            "workspace_id": self.workspace_id.map(|w| w.to_string()),
+            "email_domains": self.email_domains,
+            "is_active": self.is_active,
+            "issuer_url": self.issuer_url,
+            "client_id": self.client_id,
+            "has_client_secret": self.client_secret_encrypted.is_some(),
+            "scopes": self.scopes,
+            "authorization_endpoint": self.authorization_endpoint,
+            "token_endpoint": self.token_endpoint,
+            "userinfo_endpoint": self.userinfo_endpoint,
+            "jwks_uri": self.jwks_uri,
+            "idp_entity_id": self.idp_entity_id,
+            "idp_sso_url": self.idp_sso_url,
+            "has_idp_certificate": self.idp_certificate_pem.is_some(),
+            "sp_entity_id": self.sp_entity_id,
+            "allow_idp_initiated": self.allow_idp_initiated,
+            "attribute_mapping": self.attribute_mapping,
+            "created_at": self.created_at.to_rfc3339(),
+            "updated_at": self.updated_at.to_rfc3339(),
+        })
+    }
+}

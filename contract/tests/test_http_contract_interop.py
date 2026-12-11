@@ -503,3 +503,124 @@ async def test_webauthn_level3_rs256_synced_discoverable_and_rename(contract_cli
         f"/auth/webauthn/credentials/{cid_b64}", headers=auth_hdrs
     )
     assert d.status_code == 200, d.text
+
+
+async def test_oauth21_m2m_and_enterprise_sso_discovery(contract_client):
+    # OpenID discovery advertises /oauth/token + client_credentials grant
+    disc = (await contract_client.get("/.well-known/openid-configuration")).json()
+    assert disc["token_endpoint"].endswith("/oauth/token")
+    assert "client_credentials" in disc["grant_types_supported"]
+
+    # Unmatched email domain returns matched=False cleanly
+    hrd_none = await contract_client.post(
+        "/auth/sso/discover", json={"email": "nobody@unconfigured-domain.test"}
+    )
+    assert hrd_none.status_code == 200, hrd_none.text
+    assert hrd_none.json()["matched"] is False
+
+    admin_email = os.getenv("AUTHNZ_SUPERADMIN_EMAIL", "").strip()
+    admin_password = os.getenv("AUTHNZ_SUPERADMIN_PASSWORD", "").strip()
+    if not admin_email or not admin_password:
+        return
+
+    admin_login = await contract_client.post(
+        "/auth/login", json={"identifier": admin_email, "password": admin_password}
+    )
+    assert admin_login.status_code == 200, admin_login.text
+    admin_hdrs = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+    # 1. OAuth 2.1 M2M client_credentials flow on live Postgres 16
+    sc_resp = await contract_client.post(
+        "/admin/service-clients",
+        headers=admin_hdrs,
+        json={"name": "CI M2M Client", "scopes": ["read:tasks", "introspect"]},
+    )
+    assert sc_resp.status_code == 201, sc_resp.text
+    cid = sc_resp.json()["client_id"]
+    csec = sc_resp.json()["client_secret"]
+
+    bad_scope = await contract_client.post(
+        "/oauth/token",
+        data={"grant_type": "client_credentials", "client_id": cid, "client_secret": csec, "scope": "admin:all"},
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert bad_scope.status_code == 400
+    assert bad_scope.json()["error"] == "invalid_scope"
+
+    tok = await contract_client.post(
+        "/oauth/token",
+        data={"grant_type": "client_credentials", "client_id": cid, "client_secret": csec, "scope": "read:tasks"},
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert tok.status_code == 200, tok.text
+    m2m_jwt = tok.json()["access_token"]
+
+    jwks = (await contract_client.get("/.well-known/jwks.json")).json()["keys"]
+    hdr = pyjwt.get_unverified_header(m2m_jwt)
+    jwk = next(k for k in jwks if k["kid"] == hdr["kid"])
+    decoded = pyjwt.decode(m2m_jwt, OKPAlgorithm.from_jwk(json.dumps(jwk)), algorithms=["EdDSA"])
+    assert decoded["sub"] == f"client:{cid}"
+    assert decoded["token_use"] == "m2m"
+
+    intro = await contract_client.post(
+        "/oauth/introspect", json={"token": m2m_jwt, "client_id": cid, "client_secret": csec}
+    )
+    assert intro.status_code == 200 and intro.json()["active"] is True
+
+    # Delete client -> M2M token immediately flips inactive
+    del_sc = await contract_client.delete(f"/admin/service-clients/{cid}", headers=admin_hdrs)
+    assert del_sc.status_code == 200
+    intro_dead = await contract_client.post("/oauth/introspect", json={"token": m2m_jwt})
+    assert intro_dead.status_code == 200 and intro_dead.json()["active"] is False
+
+    # 2. Enterprise SAML 2.0 provider CRUD + Home Realm Discovery + SP Metadata/Login on Postgres 16
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "ci-idp.example.com")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subj)
+        .issuer_name(subj)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .sign(key, hashes.SHA256())
+    )
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM).decode("utf-8")
+    slug = f"ci-saml-{uuid.uuid4().hex[:6]}"
+    domain = f"{slug}.example"
+
+    sso_create = await contract_client.post(
+        "/admin/sso/providers",
+        headers=admin_hdrs,
+        json={
+            "slug": slug,
+            "display_name": "CI Enterprise SAML",
+            "protocol": "saml",
+            "idp_entity_id": "https://idp.ci.example",
+            "idp_sso_url": "https://idp.ci.example/sso",
+            "idp_certificate_pem": cert_pem,
+            "email_domains": [domain],
+        },
+    )
+    assert sso_create.status_code == 201, sso_create.text
+
+    hrd = await contract_client.post("/auth/sso/discover", json={"email": f"user@{domain}"})
+    assert hrd.status_code == 200 and hrd.json()["matched"] is True
+    assert hrd.json()["providers"][0]["slug"] == slug
+
+    md = await contract_client.get(f"/auth/saml/{slug}/metadata")
+    assert md.status_code == 200 and "AssertionConsumerService" in md.text
+
+    saml_login = await contract_client.get(f"/auth/saml/{slug}/login")
+    assert saml_login.status_code == 200 and "SAMLRequest=" in saml_login.json()["authorization_url"]
+
+    sso_del = await contract_client.delete(f"/admin/sso/providers/{slug}", headers=admin_hdrs)
+    assert sso_del.status_code == 200

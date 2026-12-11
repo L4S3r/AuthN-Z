@@ -246,6 +246,7 @@ impl JwtService {
                 })?;
                 let mut validation = Validation::new(Algorithm::HS256);
                 validation.leeway = 0;
+                validation.validate_aud = false;
                 validation.set_required_spec_claims(&["sub", "exp", "iat", "jti"]);
                 decode::<TokenClaims>(
                     token,
@@ -308,11 +309,156 @@ pub fn verify_token_with_jwks(token: &str, jwks: &Jwks) -> Result<TokenClaims> {
 
     let mut validation = Validation::new(alg);
     validation.leeway = 0;
+    validation.validate_aud = false;
     validation.set_required_spec_claims(&["sub", "exp", "iat", "jti"]);
 
     decode::<TokenClaims>(token, &decoding_key, &validation)
         .map(|data| data.claims)
         .map_err(map_jwt_error)
+}
+
+/// Verify an external OIDC provider's `id_token` against its remote JWKS JSON document.
+/// Supports asymmetric `EdDSA`, `RS256`, `RS384`, `RS512`, `ES256`, and `ES384` (strictly
+/// rejects symmetric/unsigned algorithms), validates `exp`, `aud`, optional `iss`, and `nonce`.
+pub fn verify_oidc_id_token(
+    id_token: &str,
+    jwks_json: &Value,
+    expected_issuer: Option<&str>,
+    expected_audience: &str,
+    expected_nonce: Option<&str>,
+) -> Result<Value> {
+    let header = decode_header(id_token)
+        .map_err(|e| AuthNZError::InvalidToken(format!("Malformed OIDC id_token header: {e}")))?;
+
+    let alg = header.alg;
+    let required_kty = match alg {
+        Algorithm::EdDSA => "OKP",
+        Algorithm::RS256 | Algorithm::RS384 | Algorithm::RS512 => "RSA",
+        Algorithm::ES256 | Algorithm::ES384 => "EC",
+        other => {
+            return Err(AuthNZError::InvalidToken(format!(
+                "Unsupported OIDC id_token algorithm: {other:?}"
+            )));
+        }
+    };
+
+    let keys = jwks_json
+        .get("keys")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AuthNZError::InvalidToken("Remote JWKS missing 'keys' array.".into()))?;
+
+    let candidate = if let Some(kid) = header.kid.as_deref() {
+        keys.iter()
+            .find(|k| k.get("kid").and_then(Value::as_str) == Some(kid))
+    } else {
+        let matching: Vec<&Value> = keys
+            .iter()
+            .filter(|k| k.get("kty").and_then(Value::as_str) == Some(required_kty))
+            .collect();
+        if matching.len() == 1 {
+            Some(matching[0])
+        } else {
+            None
+        }
+    }
+    .ok_or_else(|| AuthNZError::InvalidToken("No matching key in OIDC provider JWKS.".into()))?;
+
+    let kty = candidate.get("kty").and_then(Value::as_str).unwrap_or("");
+    if kty != required_kty {
+        return Err(AuthNZError::InvalidToken(format!(
+            "OIDC JWK key type '{kty}' does not match token algorithm {alg:?}."
+        )));
+    }
+
+    let decoding_key = match kty {
+        "OKP" => {
+            let x = candidate
+                .get("x")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AuthNZError::InvalidToken("OIDC OKP JWK missing 'x'.".into()))?;
+            let raw = URL_SAFE_NO_PAD
+                .decode(x)
+                .map_err(|e| AuthNZError::InvalidToken(format!("Invalid OIDC OKP JWK 'x': {e}")))?;
+            DecodingKey::from_ed_der(&raw)
+        }
+        "RSA" => {
+            let n = candidate
+                .get("n")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AuthNZError::InvalidToken("OIDC RSA JWK missing 'n'.".into()))?;
+            let e = candidate
+                .get("e")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AuthNZError::InvalidToken("OIDC RSA JWK missing 'e'.".into()))?;
+            DecodingKey::from_rsa_components(n, e)
+                .map_err(|err| AuthNZError::InvalidToken(format!("Invalid OIDC RSA JWK: {err}")))?
+        }
+        "EC" => {
+            let x = candidate
+                .get("x")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AuthNZError::InvalidToken("OIDC EC JWK missing 'x'.".into()))?;
+            let y = candidate
+                .get("y")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AuthNZError::InvalidToken("OIDC EC JWK missing 'y'.".into()))?;
+            DecodingKey::from_ec_components(x, y)
+                .map_err(|err| AuthNZError::InvalidToken(format!("Invalid OIDC EC JWK: {err}")))?
+        }
+        _ => {
+            return Err(AuthNZError::InvalidToken(format!(
+                "Unsupported OIDC JWK kty '{kty}'."
+            )));
+        }
+    };
+
+    let mut validation = Validation::new(alg);
+    validation.leeway = 60;
+    validation.validate_aud = false; // validated explicitly below for flexible string/array `aud`
+    validation.set_required_spec_claims(&["sub", "exp"]);
+
+    let data = decode::<Value>(id_token, &decoding_key, &validation).map_err(map_jwt_error)?;
+    let claims = data.claims;
+
+    // Validate `aud` (either string == client_id or array containing client_id)
+    let aud_ok = match claims.get("aud") {
+        Some(Value::String(s)) => s == expected_audience,
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s == expected_audience)),
+        _ => false,
+    };
+    if !aud_ok {
+        return Err(AuthNZError::InvalidToken(
+            "OIDC id_token 'aud' claim does not match client_id.".into(),
+        ));
+    }
+
+    // Validate `iss` if expected_issuer is provided
+    if let Some(exp_iss) = expected_issuer {
+        let actual_iss = claims
+            .get("iss")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim_end_matches('/');
+        if actual_iss != exp_iss.trim_end_matches('/') {
+            return Err(AuthNZError::InvalidToken(format!(
+                "OIDC id_token issuer mismatch: expected '{exp_iss}', got '{actual_iss}'."
+            )));
+        }
+    }
+
+    // Validate `nonce` if expected_nonce is provided
+    if let Some(exp_nonce) = expected_nonce {
+        let actual_nonce = claims.get("nonce").and_then(Value::as_str).unwrap_or("");
+        if actual_nonce != exp_nonce {
+            return Err(AuthNZError::InvalidToken(
+                "OIDC id_token 'nonce' claim mismatch.".into(),
+            ));
+        }
+    }
+
+    Ok(claims)
 }
 
 fn build_claims(

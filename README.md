@@ -18,13 +18,15 @@
 
 ### 1. Authentication (AuthN)
 - **Dual-Engine Password Hashing:** Argon2id (OWASP recommended) & Bcrypt with transparent zero-downtime rehash migration on login.
-- **Asymmetric EdDSA (Ed25519) + Legacy HS256 JWTs:** Published via `GET /.well-known/jwks.json` and `GET /.well-known/openid-configuration`, with AES-256-GCM encrypted key persistence (`signing_keys`), zero-downtime `authnz keys rotate`, and `JWT_LEGACY_HS256_ACCEPT_UNTIL` migration window.
+- **Asymmetric EdDSA (Ed25519) + Legacy HS256 JWTs:** Published via `GET /.well-known/jwks.json` and `GET /.well-known/openid-configuration`, with AES-256-GCM encrypted key persistence (`signing_keys`), zero-downtime live hot-reload (`POST /admin/keys/rotate` / `authnz keys rotate` + Redis Pub/Sub cluster sync), and `JWT_LEGACY_HS256_ACCEPT_UNTIL` migration window.
 - **Stateless Token Families & Theft Cascade:** Automatic refresh token rotation with instant family-wide cascade revocation on replay/theft.
 - **Stateful Redis Distributed Sessions:** Sub-millisecond session validation and remote multi-device logout (`logout_all_devices`).
-- **FIDO2 / WebAuthn Passkeys:** Platform biometrics & hardware security keys with lazy v1 `python-fido2` credential compatibility.
+- **Email Verification, Passwordless Magic Link & 6-Digit OTP:** Optional login verification enforcement (`REQUIRE_EMAIL_VERIFICATION`), anti-enumeration magic link + OTP login with brute-force lockouts and MFA preservation, and normalized multi-provider Account Linking (`/auth/identities`).
+- **WebAuthn Level 3 Passkeys:** Pure-Rust FIDO2/Passkey verification supporting `ES256`, `EdDSA`, `RS256`, and `ES384`, synced cloud passkeys (`sign_count == 0`), W3C browser JSON + v1 flat payloads, O(1) indexed discoverable login, credential renaming, and lockout protection.
 - **RFC 6238 TOTP MFA & Trusted Devices:** Authenticator enrollment, constant-time single-use recovery backup codes, and User-Agent-bound trusted device tokens.
-- **Social OAuth2 / OIDC:** Google, GitHub, and Microsoft Entra ID with PKCE verification and synchronous `oauth.provision` webhook hooks.
-- **Transactional SMTP (`lettre`):** Non-blocking Rustls STARTTLS/TLS password-reset and workspace invitation emails with graceful console fallback.
+- **Social OAuth2, Dynamic Generic OIDC & Pure-Rust Enterprise SAML 2.0 SSO:** Built-in Google, GitHub, and Microsoft Entra ID plus runtime-configurable OIDC providers (Okta, Keycloak, Auth0, Cognito, Authentik with auto-discovery + JWKS `id_token` verification), pure-Rust SAML 2.0 SP (`GET /auth/saml/{slug}/metadata`, HTTP-Redirect `AuthnRequest`, HTTP-POST ACS with XML-DSig/XSW/replay protection), and email-domain Home Realm Discovery (`POST /auth/sso/discover`).
+- **OAuth 2.1 `client_credentials` M2M Tokens (`POST /oauth/token`):** Scope-attenuated EdDSA JWTs for backend microservices and automation backed by `service_clients` with instant deletion revocation.
+- **Transactional SMTP (`lettre`):** Non-blocking Rustls STARTTLS/TLS verification, magic link, OTP, password-reset, and workspace invitation emails with graceful console fallback.
 
 ![W3C FIDO2 and WebAuthn Passkey Ceremony Flowchart](assets/webauthn_passkey_ceremony_flowchart.jpg)
 
@@ -60,10 +62,10 @@
 Auth N&Z/
 ├── Cargo.toml                 # Rust workspace root (v2.0.0)
 ├── crates/
-│   ├── authnz-core/           # Pure, #![forbid(unsafe_code)] crypto, JWT/JWKS, MFA, WebAuthn-compat, RBAC/ABAC, webhooks
+│   ├── authnz-core/           # Pure, #![forbid(unsafe_code)] crypto, JWT/JWKS, OIDC/SAML 2.0, MFA, WebAuthn L3, RBAC/ABAC, webhooks
 │   ├── authnz-store/          # SQLx PostgreSQL store + migrations, Redis L2/sessions/pub-sub, Moka L1 cache, MemoryStore
-│   ├── authnz-server/         # Embeddable Axum Router: 9 IAM routers + JWKS, introspect, /authz/forward, /authz/check, SMTP
-│   └── authnz-cli/            # Single `authnz` binary: serve, migrate, users, workspaces, policies, audit, keys, clients, webhooks
+│   ├── authnz-server/         # Embeddable Axum Router: IAM, Passkeys, OIDC/SAML SSO, OAuth 2.1 M2M, JWKS, introspect, /authz/*, SMTP
+│   └── authnz-cli/            # Single `authnz` binary: serve, migrate, users, workspaces, policies, audit, keys, clients, sso, webhooks
 ├── bindings/
 │   ├── python/                # PyO3 native extension (`auth_nz._core`) bundled into `l4s3r-authnz` wheels via maturin
 │   ├── node/                  # napi-rs native addon (`@l4s3r/authnz`)

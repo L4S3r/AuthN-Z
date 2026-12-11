@@ -84,7 +84,7 @@ async fn start_link_identity(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let prov = provider.trim().to_lowercase();
-    let available = oauth::configured_providers(&state);
+    let available = oauth::all_configured_oauth_providers(&state).await;
     if !available.iter().any(|p| p == &prov) {
         return Err(ApiError::not_found(format!(
             "OAuth provider '{prov}' is not configured on this server."
@@ -100,6 +100,7 @@ async fn start_link_identity(
 
     let (verifier, challenge) = oauth::generate_pkce();
     let oauth_state = oauth::random_state();
+    let nonce = oauth::random_state();
     let redirect_uri = req.redirect_uri.unwrap_or_else(|| {
         format!(
             "{}/api/v1/auth/oauth/{prov}/callback",
@@ -119,6 +120,7 @@ async fn start_link_identity(
                 "link_user_id": principal.user.id.to_string(),
                 "provider": prov,
                 "code_verifier": verifier,
+                "nonce": nonce,
                 "redirect_uri": redirect_uri,
                 "target_app_url": target_app_url,
             }),
@@ -126,8 +128,15 @@ async fn start_link_identity(
         )
         .await;
 
-    let auth_url =
-        oauth::build_provider_auth_url(&state, &prov, &redirect_uri, &oauth_state, &challenge)?;
+    let auth_url = oauth::build_provider_auth_url(
+        &state,
+        &prov,
+        &redirect_uri,
+        &oauth_state,
+        &challenge,
+        Some(&nonce),
+    )
+    .await?;
 
     Ok(Json(json!({
         "status": "SUCCESS",
@@ -158,6 +167,7 @@ async fn exchange_link_identity(
         &req.code,
         &redirect_uri,
         req.code_verifier.as_deref(),
+        None,
     )
     .await?;
 

@@ -44,7 +44,9 @@ For existing HS256 deployments migrating to EdDSA, set `JWT_LEGACY_HS256_ACCEPT_
 
 ## 3. Real-Time Revocation & Fine-Grained Authorization APIs
 
-- **RFC 7662 Token Introspection (`POST /oauth/introspect`)**: Accepts `application/x-www-form-urlencoded` or JSON (`{"token": "..."}`), authenticated via HTTP Basic or body `client_id` / `client_secret` provisioned with `authnz clients create --name billing-api`. Reports immediate `active: false` upon logout or token-family theft cascade.
+- **OAuth 2.1 `client_credentials` M2M Tokens (`POST /oauth/token`):** Authenticate provisioned `service_clients` via HTTP Basic or form/JSON body (`grant_type=client_credentials`) with strict scope attenuation (`400 invalid_scope`), minting EdDSA M2M JWTs verifiable statelessly across all 8 SDKs via `/.well-known/jwks.json` and immediately revocable via `DELETE /admin/service-clients/{client_id}` + `POST /oauth/introspect`.
+- **Dynamic Generic OIDC & Enterprise SAML 2.0 SSO (`sso_providers`):** Register Okta, Keycloak, Auth0, Microsoft Entra ID, Google Workspace, or custom OIDC/SAML IdPs at runtime via `POST /admin/sso/providers` or `authnz sso add-oidc` / `authnz sso add-saml` (with AES-256-GCM encrypted secrets, automatic OIDC discovery + JWKS `id_token` verification, pure-Rust XML-DSig/Exc-C14N SAML 2.0 SP at `/auth/saml/{slug}/{metadata,login,acs}`, and email-domain Home Realm Discovery at `POST /auth/sso/discover`).
+- **RFC 7662 Token Introspection (`POST /oauth/introspect`)**: Accepts `application/x-www-form-urlencoded` or JSON (`{"token": "..."}`), authenticated via HTTP Basic or body `client_id` / `client_secret` provisioned with `authnz clients create --name billing-api`. Reports immediate `active: false` upon logout, M2M client revocation, or token-family theft cascade.
 - **Authorization API (`POST /authz/check` & `POST /authz/check/batch`)**: Evaluates RBAC, ABAC (`policies/rules.json`), and optional remote OPA (`policies/authnz.rego` with circuit breaker) using the same L1/L2 permission cache.
 - **Live OpenAPI & Swagger**: `GET /openapi.json` and `GET /docs`.
 

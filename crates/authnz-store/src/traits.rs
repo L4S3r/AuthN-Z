@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use crate::models::{
     AuditLogRecord, AuditQuery, CreateUserInput, DbStats, NewAuditEvent, OtpVerifyOutcome,
-    PasswordResetRecord, ServiceClientRecord, SigningKeyRecord, TrustedDeviceRecord,
-    UpdateUserInput, UserIdentityRecord, UserRecord, VerificationTokenRecord,
+    PasswordResetRecord, ServiceClientRecord, SigningKeyRecord, SsoProviderRecord,
+    TrustedDeviceRecord, UpdateUserInput, UserIdentityRecord, UserRecord, VerificationTokenRecord,
     WebAuthnCredentialRecord, WebhookEndpointRecord, WebhookOutboxRecord, WorkspaceMemberRecord,
     WorkspaceRecord,
 };
@@ -218,6 +218,18 @@ pub trait IdentityStore: Send + Sync {
     ) -> Result<ServiceClientRecord>;
     async fn get_service_client(&self, client_id: &str) -> Result<Option<ServiceClientRecord>>;
     async fn list_service_clients(&self) -> Result<Vec<ServiceClientRecord>>;
+    async fn delete_service_client(&self, client_id: &str) -> Result<bool>;
+
+    // --- Dynamic OIDC & SAML 2.0 SSO Providers ---
+    async fn upsert_sso_provider(&self, record: SsoProviderRecord) -> Result<SsoProviderRecord>;
+    async fn get_sso_provider(&self, slug: &str) -> Result<Option<SsoProviderRecord>>;
+    async fn list_sso_providers(
+        &self,
+        protocol: Option<&str>,
+        active_only: bool,
+    ) -> Result<Vec<SsoProviderRecord>>;
+    async fn find_sso_providers_by_domain(&self, domain: &str) -> Result<Vec<SsoProviderRecord>>;
+    async fn delete_sso_provider(&self, slug: &str) -> Result<bool>;
 
     // --- Webhooks & Transactional Outbox ---
     async fn create_webhook_endpoint(

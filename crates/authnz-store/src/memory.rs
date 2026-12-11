@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use crate::models::{
     AuditLogRecord, AuditQuery, CreateUserInput, DbStats, NewAuditEvent, OtpVerifyOutcome,
-    PasswordResetRecord, ServiceClientRecord, SigningKeyRecord, TrustedDeviceRecord,
-    UpdateUserInput, UserIdentityRecord, UserRecord, VerificationTokenRecord,
+    PasswordResetRecord, ServiceClientRecord, SigningKeyRecord, SsoProviderRecord,
+    TrustedDeviceRecord, UpdateUserInput, UserIdentityRecord, UserRecord, VerificationTokenRecord,
     WebAuthnCredentialRecord, WebhookEndpointRecord, WebhookOutboxRecord, WorkspaceMemberRecord,
     WorkspaceRecord,
 };
@@ -31,6 +31,7 @@ struct MemoryData {
     verification_tokens: Vec<VerificationTokenRecord>,
     user_identities: Vec<UserIdentityRecord>,
     webauthn_credentials: Vec<WebAuthnCredentialRecord>,
+    sso_providers: HashMap<String, SsoProviderRecord>,
 }
 
 /// Thread-safe in-memory `IdentityStore` for fast tests and zero-DB local contract runs.
@@ -991,6 +992,72 @@ impl IdentityStore for MemoryStore {
     async fn list_service_clients(&self) -> Result<Vec<ServiceClientRecord>> {
         let g = self.inner.read().await;
         Ok(g.service_clients.values().cloned().collect())
+    }
+
+    async fn delete_service_client(&self, client_id: &str) -> Result<bool> {
+        let mut g = self.inner.write().await;
+        Ok(g.service_clients.remove(client_id).is_some())
+    }
+
+    async fn upsert_sso_provider(
+        &self,
+        mut record: SsoProviderRecord,
+    ) -> Result<SsoProviderRecord> {
+        let mut g = self.inner.write().await;
+        record.slug = record.slug.trim().to_lowercase();
+        record.protocol = record.protocol.trim().to_lowercase();
+        record.email_domains = record
+            .email_domains
+            .into_iter()
+            .map(|d| d.trim().to_lowercase())
+            .filter(|d| !d.is_empty())
+            .collect();
+        record.updated_at = Utc::now();
+        g.sso_providers.insert(record.slug.clone(), record.clone());
+        Ok(record)
+    }
+
+    async fn get_sso_provider(&self, slug: &str) -> Result<Option<SsoProviderRecord>> {
+        let g = self.inner.read().await;
+        Ok(g.sso_providers.get(&slug.trim().to_lowercase()).cloned())
+    }
+
+    async fn list_sso_providers(
+        &self,
+        protocol: Option<&str>,
+        active_only: bool,
+    ) -> Result<Vec<SsoProviderRecord>> {
+        let g = self.inner.read().await;
+        let proto_clean = protocol.map(|p| p.trim().to_lowercase());
+        let mut out: Vec<SsoProviderRecord> = g
+            .sso_providers
+            .values()
+            .filter(|p| !active_only || p.is_active)
+            .filter(|p| proto_clean.as_deref().is_none_or(|pr| p.protocol == pr))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.slug.cmp(&b.slug));
+        Ok(out)
+    }
+
+    async fn find_sso_providers_by_domain(&self, domain: &str) -> Result<Vec<SsoProviderRecord>> {
+        let clean = domain.trim().to_lowercase();
+        let g = self.inner.read().await;
+        let mut out: Vec<SsoProviderRecord> = g
+            .sso_providers
+            .values()
+            .filter(|p| p.is_active && p.email_domains.iter().any(|d| d == &clean))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.slug.cmp(&b.slug));
+        Ok(out)
+    }
+
+    async fn delete_sso_provider(&self, slug: &str) -> Result<bool> {
+        let mut g = self.inner.write().await;
+        Ok(g.sso_providers
+            .remove(&slug.trim().to_lowercase())
+            .is_some())
     }
 
     async fn create_webhook_endpoint(

@@ -8,5 +8,7 @@ pub mod mfa;
 pub mod oauth;
 pub mod passwordless;
 pub mod policy;
+pub mod saml;
+pub mod sso_admin;
 pub mod webauthn;
 pub mod workspaces;
