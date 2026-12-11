@@ -382,3 +382,124 @@ async def test_email_verification_magic_link_otp_and_identities(contract_client)
         "/auth/email-otp/verify", json={"email": email, "code": ml_mail["otp"]}
     )
     assert otp_replay.status_code == 400
+
+
+async def test_webauthn_level3_rs256_synced_discoverable_and_rename(contract_client):
+    """Verify WebAuthn Level 3 RS256 (-257), W3C nested browser JSON, synced sign_count=0 repeated
+    discoverable logins, duplicate protection (409), and passkey rename (PATCH) on live store."""
+    import base64
+    import hashlib
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    from fido2 import cbor
+    from fido2.cose import RS256
+    from fido2.webauthn import AttestedCredentialData, AuthenticatorData
+
+    def b64url(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+    access_token, _, user_id, _ = await _register_and_login(contract_client)
+    auth_hdrs = {"Authorization": f"Bearer {access_token}"}
+
+    reg_opts = await contract_client.post("/auth/webauthn/register/options", headers=auth_hdrs)
+    assert reg_opts.status_code == 200, reg_opts.text
+    opts = reg_opts.json()["options"]
+    assert opts["authenticatorSelection"]["residentKey"] in ("preferred", "required", "discouraged")
+    assert any(p["alg"] == -257 for p in opts["pubKeyCredParams"])
+    assert any(p["alg"] == -35 for p in opts["pubKeyCredParams"])
+
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    cose = RS256.from_cryptography_key(priv.public_key())
+    cred_id = b"l3_rs256_" + uuid.uuid4().bytes[:8]
+    cid_b64 = b64url(cred_id)
+    rp_hash = hashlib.sha256(b"localhost").digest()
+
+    att_cred = AttestedCredentialData.create(b"\x22" * 16, cred_id, cose)
+    # UP(0x01) | UV(0x04) | BE(0x08) | BS(0x10) | AT(0x40)
+    reg_flags = 0x01 | 0x04 | 0x08 | 0x10 | 0x40
+    auth_data = AuthenticatorData.create(rp_hash, reg_flags, 0, att_cred)
+    att_obj = cbor.encode({"fmt": "none", "authData": auth_data, "attStmt": {}})
+    reg_cd = json.dumps(
+        {
+            "type": "webauthn.create",
+            "challenge": opts["challenge"],
+            "origin": "http://localhost:3000",
+            "crossOrigin": False,
+        }
+    ).encode("utf-8")
+
+    # Standard W3C nested browser PublicKeyCredential JSON
+    reg_ver = await contract_client.post(
+        "/auth/webauthn/register/verify",
+        headers=auth_hdrs,
+        json={
+            "id": cid_b64,
+            "rawId": cid_b64,
+            "device_label": "Windows Hello TPM",
+            "response": {
+                "clientDataJSON": b64url(reg_cd),
+                "attestationObject": b64url(att_obj),
+                "transports": ["internal"],
+            },
+        },
+    )
+    assert reg_ver.status_code == 200, reg_ver.text
+    pk = reg_ver.json()["passkey"]
+    assert pk["cose_alg"] == -257
+    assert pk["backup_eligible"] is True
+    assert pk["backup_state"] is True
+    assert pk["user_verified"] is True
+
+    # Two consecutive usernameless (discoverable) RS256 logins with sign_count=0 must both pass
+    user_handle_b64 = b64url(user_id.encode("utf-8"))
+    for _ in range(2):
+        ao = await contract_client.post("/auth/webauthn/authenticate/options", json={})
+        assert ao.status_code == 200, ao.text
+        ch = ao.json()["options"]["challenge"]
+        cd = json.dumps(
+            {
+                "type": "webauthn.get",
+                "challenge": ch,
+                "origin": "http://localhost:3000",
+            }
+        ).encode("utf-8")
+        ad = AuthenticatorData.create(rp_hash, 0x01 | 0x04 | 0x08 | 0x10, 0)
+        sig = priv.sign(
+            ad + hashlib.sha256(cd).digest(),
+            padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
+        av = await contract_client.post(
+            "/auth/webauthn/authenticate/verify",
+            json={
+                "id": cid_b64,
+                "response": {
+                    "clientDataJSON": b64url(cd),
+                    "authenticatorData": b64url(ad),
+                    "signature": b64url(sig),
+                    "userHandle": user_handle_b64,
+                },
+            },
+        )
+        assert av.status_code == 200, av.text
+        assert av.json()["user_id"] == user_id
+
+    # Rename passkey via PATCH
+    ren = await contract_client.patch(
+        f"/auth/webauthn/credentials/{cid_b64}",
+        headers=auth_hdrs,
+        json={"device_label": "Workstation Hello"},
+    )
+    assert ren.status_code == 200, ren.text
+    assert ren.json()["passkey"]["device_label"] == "Workstation Hello"
+
+    # Identities API reflects the indexed passkey_count == 1
+    idents = await contract_client.get("/auth/identities", headers=auth_hdrs)
+    assert idents.status_code == 200, idents.text
+    assert idents.json()["passkey_count"] == 1
+
+    # Cleanup
+    d = await contract_client.delete(
+        f"/auth/webauthn/credentials/{cid_b64}", headers=auth_hdrs
+    )
+    assert d.status_code == 200, d.text

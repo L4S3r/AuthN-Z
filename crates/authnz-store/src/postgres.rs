@@ -10,7 +10,8 @@ use crate::models::{
     AuditLogRecord, AuditQuery, CreateUserInput, DbStats, NewAuditEvent, OtpVerifyOutcome,
     PasswordResetRecord, ServiceClientRecord, SigningKeyRecord, TrustedDeviceRecord,
     UpdateUserInput, UserIdentityRecord, UserRecord, VerificationTokenRecord,
-    WebhookEndpointRecord, WebhookOutboxRecord, WorkspaceMemberRecord, WorkspaceRecord,
+    WebAuthnCredentialRecord, WebhookEndpointRecord, WebhookOutboxRecord, WorkspaceMemberRecord,
+    WorkspaceRecord,
 };
 use crate::traits::IdentityStore;
 
@@ -115,6 +116,27 @@ fn row_to_user_identity(row: &sqlx::postgres::PgRow) -> UserIdentityRecord {
         provider_user_id: row.get("provider_user_id"),
         email: row.get("email"),
         profile: row.get("profile"),
+        created_at: row.get("created_at"),
+        last_used_at: row.get("last_used_at"),
+    }
+}
+
+fn row_to_webauthn_credential(row: &sqlx::postgres::PgRow) -> WebAuthnCredentialRecord {
+    let sc: i64 = row.get("sign_count");
+    WebAuthnCredentialRecord {
+        id: row.get("id"),
+        user_id: row.get("user_id"),
+        credential_id: row.get("credential_id"),
+        public_key: row.get("public_key"),
+        cose_alg: row.get("cose_alg"),
+        aaguid: row.get("aaguid"),
+        sign_count: u32::try_from(sc.max(0)).unwrap_or(u32::MAX),
+        device_label: row.get("device_label"),
+        transports: parse_string_vec(row.get("transports")),
+        backup_eligible: row.get("backup_eligible"),
+        backup_state: row.get("backup_state"),
+        user_verified: row.get("user_verified"),
+        attestation_format: row.get("attestation_format"),
         created_at: row.get("created_at"),
         last_used_at: row.get("last_used_at"),
     }
@@ -587,6 +609,127 @@ impl IdentityStore for PostgresStore {
             .map_err(map_sqlx_err)?
         };
         Ok(row.as_ref().map(row_to_user_identity))
+    }
+
+    async fn create_webauthn_credential(
+        &self,
+        record: WebAuthnCredentialRecord,
+    ) -> Result<WebAuthnCredentialRecord> {
+        let transports_json = Value::from(record.transports.clone());
+        let row = sqlx::query(
+            "INSERT INTO webauthn_credentials \
+               (id, user_id, credential_id, public_key, cose_alg, aaguid, sign_count, device_label, \
+                transports, backup_eligible, backup_state, user_verified, attestation_format, created_at, last_used_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+             RETURNING id, user_id, credential_id, public_key, cose_alg, aaguid, sign_count, device_label, \
+                       transports, backup_eligible, backup_state, user_verified, attestation_format, created_at, last_used_at",
+        )
+        .bind(record.id)
+        .bind(record.user_id)
+        .bind(&record.credential_id)
+        .bind(&record.public_key)
+        .bind(record.cose_alg)
+        .bind(&record.aaguid)
+        .bind(i64::from(record.sign_count))
+        .bind(&record.device_label)
+        .bind(&transports_json)
+        .bind(record.backup_eligible)
+        .bind(record.backup_state)
+        .bind(record.user_verified)
+        .bind(&record.attestation_format)
+        .bind(record.created_at)
+        .bind(record.last_used_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(row_to_webauthn_credential(&row))
+    }
+
+    async fn get_webauthn_credential_by_id(
+        &self,
+        credential_id: &str,
+    ) -> Result<Option<WebAuthnCredentialRecord>> {
+        let row = sqlx::query(
+            "SELECT id, user_id, credential_id, public_key, cose_alg, aaguid, sign_count, device_label, \
+                    transports, backup_eligible, backup_state, user_verified, attestation_format, created_at, last_used_at \
+             FROM webauthn_credentials WHERE credential_id = $1",
+        )
+        .bind(credential_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(row.as_ref().map(row_to_webauthn_credential))
+    }
+
+    async fn list_webauthn_credentials(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<WebAuthnCredentialRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, user_id, credential_id, public_key, cose_alg, aaguid, sign_count, device_label, \
+                    transports, backup_eligible, backup_state, user_verified, attestation_format, created_at, last_used_at \
+             FROM webauthn_credentials WHERE user_id = $1 ORDER BY created_at ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows.iter().map(row_to_webauthn_credential).collect())
+    }
+
+    async fn update_webauthn_credential_usage(
+        &self,
+        credential_id: &str,
+        new_sign_count: u32,
+        backup_state: bool,
+        user_verified: bool,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE webauthn_credentials \
+             SET sign_count = $2, backup_state = $3, user_verified = $4, last_used_at = NOW() \
+             WHERE credential_id = $1",
+        )
+        .bind(credential_id)
+        .bind(i64::from(new_sign_count))
+        .bind(backup_state)
+        .bind(user_verified)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn rename_webauthn_credential(
+        &self,
+        user_id: Uuid,
+        credential_id: &str,
+        device_label: &str,
+    ) -> Result<Option<WebAuthnCredentialRecord>> {
+        let row = sqlx::query(
+            "UPDATE webauthn_credentials SET device_label = $3 \
+             WHERE user_id = $1 AND credential_id = $2 \
+             RETURNING id, user_id, credential_id, public_key, cose_alg, aaguid, sign_count, device_label, \
+                       transports, backup_eligible, backup_state, user_verified, attestation_format, created_at, last_used_at",
+        )
+        .bind(user_id)
+        .bind(credential_id)
+        .bind(device_label)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(row.as_ref().map(row_to_webauthn_credential))
+    }
+
+    async fn delete_webauthn_credential(&self, user_id: Uuid, credential_id: &str) -> Result<bool> {
+        let res = sqlx::query(
+            "DELETE FROM webauthn_credentials WHERE user_id = $1 AND credential_id = $2",
+        )
+        .bind(user_id)
+        .bind(credential_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn create_password_reset_token(

@@ -22,6 +22,11 @@ pub struct AppConfig {
     pub webauthn_enabled: bool,
     pub webauthn_rp_id: String,
     pub webauthn_rp_name: String,
+    pub webauthn_allowed_origins: Vec<String>,
+    pub webauthn_user_verification: String,
+    pub webauthn_resident_key: String,
+    pub webauthn_attestation: String,
+    pub webauthn_allow_cross_origin: bool,
 
     // Database & Redis
     pub database_url: String,
@@ -198,6 +203,16 @@ impl AppConfig {
             })
             .unwrap_or_default();
 
+        let webauthn_allowed_origins = env::var("WEBAUTHN_ALLOWED_ORIGINS")
+            .ok()
+            .map(|raw| {
+                raw.split(',')
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let access_token_expire_minutes: i64 = env_parse("ACCESS_TOKEN_EXPIRE_MINUTES", 15);
         let refresh_token_expire_days: i64 = env_parse("REFRESH_TOKEN_EXPIRE_DAYS", 7);
         let default_key_grace_seconds = (access_token_expire_minutes * 60)
@@ -225,6 +240,12 @@ impl AppConfig {
             webauthn_enabled: env_bool("WEBAUTHN_ENABLED", true),
             webauthn_rp_id: env_str("WEBAUTHN_RP_ID", &default_rp_id),
             webauthn_rp_name: env_str("WEBAUTHN_RP_NAME", "Auth N&Z"),
+            webauthn_allowed_origins,
+            webauthn_user_verification: env_str("WEBAUTHN_USER_VERIFICATION", "preferred")
+                .to_lowercase(),
+            webauthn_resident_key: env_str("WEBAUTHN_RESIDENT_KEY", "preferred").to_lowercase(),
+            webauthn_attestation: env_str("WEBAUTHN_ATTESTATION", "none").to_lowercase(),
+            webauthn_allow_cross_origin: env_bool("WEBAUTHN_ALLOW_CROSS_ORIGIN", false),
             database_url,
             db_pool_size: env_parse("DB_POOL_SIZE", 10),
             redis_url,

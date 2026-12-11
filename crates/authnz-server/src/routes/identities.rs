@@ -62,6 +62,7 @@ async fn list_identities(
 ) -> Result<Json<Value>, ApiError> {
     let user = &principal.user;
     let identities = state.store.list_user_identities(user.id).await?;
+    let passkeys = crate::routes::webauthn::sync_legacy_passkeys_for_user(&state, user).await?;
     let items: Vec<Value> = identities.iter().map(|i| i.to_public_json()).collect();
 
     Ok(Json(json!({
@@ -70,7 +71,7 @@ async fn list_identities(
         "email": user.email,
         "email_verified": user.is_email_verified(),
         "has_password": user.has_password(),
-        "passkey_count": user.passkey_count(),
+        "passkey_count": passkeys.len(),
         "identities": items,
     })))
 }
@@ -298,7 +299,10 @@ async fn unlink_identity(
 
     // Lockout protection: refuse to remove the user's last authentication method
     let remaining_identities = identities.len().saturating_sub(1);
-    if remaining_identities == 0 && !user.has_password() && user.passkey_count() == 0 {
+    let passkey_count = crate::routes::webauthn::sync_legacy_passkeys_for_user(&state, user)
+        .await?
+        .len();
+    if remaining_identities == 0 && !user.has_password() && passkey_count == 0 {
         return Err(ApiError::custom(
             StatusCode::BAD_REQUEST,
             "CANNOT_UNLINK_LAST_IDENTITY",

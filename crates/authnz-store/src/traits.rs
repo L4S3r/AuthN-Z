@@ -7,7 +7,8 @@ use crate::models::{
     AuditLogRecord, AuditQuery, CreateUserInput, DbStats, NewAuditEvent, OtpVerifyOutcome,
     PasswordResetRecord, ServiceClientRecord, SigningKeyRecord, TrustedDeviceRecord,
     UpdateUserInput, UserIdentityRecord, UserRecord, VerificationTokenRecord,
-    WebhookEndpointRecord, WebhookOutboxRecord, WorkspaceMemberRecord, WorkspaceRecord,
+    WebAuthnCredentialRecord, WebhookEndpointRecord, WebhookOutboxRecord, WorkspaceMemberRecord,
+    WorkspaceRecord,
 };
 
 #[async_trait]
@@ -70,6 +71,34 @@ pub trait IdentityStore: Send + Sync {
         user_id: Uuid,
         id_or_provider: &str,
     ) -> Result<Option<UserIdentityRecord>>;
+
+    // --- WebAuthn Level 3 Passkey Credentials ---
+    async fn create_webauthn_credential(
+        &self,
+        record: WebAuthnCredentialRecord,
+    ) -> Result<WebAuthnCredentialRecord>;
+    async fn get_webauthn_credential_by_id(
+        &self,
+        credential_id: &str,
+    ) -> Result<Option<WebAuthnCredentialRecord>>;
+    async fn list_webauthn_credentials(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<WebAuthnCredentialRecord>>;
+    async fn update_webauthn_credential_usage(
+        &self,
+        credential_id: &str,
+        new_sign_count: u32,
+        backup_state: bool,
+        user_verified: bool,
+    ) -> Result<bool>;
+    async fn rename_webauthn_credential(
+        &self,
+        user_id: Uuid,
+        credential_id: &str,
+        device_label: &str,
+    ) -> Result<Option<WebAuthnCredentialRecord>>;
+    async fn delete_webauthn_credential(&self, user_id: Uuid, credential_id: &str) -> Result<bool>;
 
     // --- Password Resets ---
     async fn create_password_reset_token(

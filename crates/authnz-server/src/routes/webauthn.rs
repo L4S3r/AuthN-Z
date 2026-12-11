@@ -1,26 +1,33 @@
+//! Full W3C WebAuthn Level 3 Passkey Router (`routes/webauthn.rs`)
+//! - Supports ES256 (-7), EdDSA (-8), RS256 (-257), and ES384 (-35)
+//! - Accepts BOTH v1 flat JSON payloads AND standard W3C browser `PublicKeyCredential` nested JSON
+//! - O(1) indexed `webauthn_credentials` lookup for discoverable (usernameless) passkey login
+//! - Zero-downtime lazy backfill from legacy v1 `users.metadata.passkeys`
+//! - `PATCH /auth/webauthn/credentials/{credential_id}` rename + last-method delete lockout guard
+
+use std::sync::Arc;
+
 use authnz_core::{
     webauthn_compat::{
-        b64url_decode, parse_fido2_attested_credential_data, verify_legacy_assertion,
-        LegacyAssertionInput,
+        b64url_decode, parse_fido2_attested_credential_data, verify_assertion,
+        verify_registration_attestation, LegacyAssertionInput, RegistrationVerifyInput,
     },
     AuthNZError,
 };
-use authnz_store::{NewAuditEvent, UpdateUserInput};
+use authnz_store::{NewAuditEvent, UpdateUserInput, UserRecord, WebAuthnCredentialRecord};
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, patch, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::Utc;
-use ciborium::Value as CborValue;
+use chrono::{DateTime, Utc};
 use rand::{rngs::OsRng, RngCore};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use uuid::Uuid;
 
 use crate::{
     cookies::append_auth_cookies,
@@ -38,16 +45,40 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/auth/webauthn/credentials", get(list_credentials))
         .route(
             "/auth/webauthn/credentials/{credential_id}",
-            delete(delete_credential),
+            patch(rename_credential).delete(delete_credential),
         )
 }
 
+/// Accepts either v1 flat registration payload OR standard W3C browser `PublicKeyCredential` JSON.
 #[derive(Debug, Deserialize)]
 struct RegisterVerifyRequest {
-    client_data_json: String,
-    attestation_object: String,
+    // v1 flat fields
+    #[serde(default)]
+    client_data_json: Option<String>,
+    #[serde(default)]
+    attestation_object: Option<String>,
+    #[serde(default)]
     credential_id: Option<String>,
+    #[serde(default)]
     device_label: Option<String>,
+    #[serde(default)]
+    transports: Option<Vec<String>>,
+    // Standard W3C browser fields
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, rename = "rawId")]
+    raw_id: Option<String>,
+    #[serde(default)]
+    response: Option<BrowserRegistrationResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowserRegistrationResponse {
+    #[serde(rename = "clientDataJSON")]
+    client_data_json: String,
+    #[serde(rename = "attestationObject")]
+    attestation_object: String,
+    #[serde(default)]
     transports: Option<Vec<String>>,
 }
 
@@ -56,15 +87,45 @@ struct AuthOptionsRequest {
     identifier: Option<String>,
 }
 
+/// Accepts either v1 flat assertion payload OR standard W3C browser `PublicKeyCredential` JSON.
 #[derive(Debug, Deserialize)]
 struct AuthVerifyRequest {
+    // v1 flat fields
+    #[serde(default)]
+    client_data_json: Option<String>,
+    #[serde(default)]
+    authenticator_data: Option<String>,
+    #[serde(default)]
+    signature: Option<String>,
+    #[serde(default)]
+    credential_id: Option<String>,
+    #[serde(default)]
+    user_handle: Option<String>,
+    #[serde(default)]
+    identifier: Option<String>,
+    // Standard W3C browser fields
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, rename = "rawId")]
+    raw_id: Option<String>,
+    #[serde(default)]
+    response: Option<BrowserAssertionResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowserAssertionResponse {
+    #[serde(rename = "clientDataJSON")]
     client_data_json: String,
+    #[serde(rename = "authenticatorData")]
     authenticator_data: String,
     signature: String,
-    credential_id: String,
-    #[allow(dead_code)]
+    #[serde(default, rename = "userHandle")]
     user_handle: Option<String>,
-    identifier: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenameCredentialRequest {
+    device_label: String,
 }
 
 fn ensure_webauthn_enabled(state: &AppState) -> Result<(), ApiError> {
@@ -76,8 +137,24 @@ fn ensure_webauthn_enabled(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Validate WebAuthn origin against explicit `WEBAUTHN_ALLOWED_ORIGINS` (including native
+/// `android:apk-key-hash:...` and `ios:bundle-id:...`), `FRONTEND_URL`, CORS origins, or RP ID domain.
 fn verify_origin(state: &AppState, origin: &str) -> bool {
-    let trimmed = origin.trim_end_matches('/');
+    let trimmed = origin.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    if state
+        .config
+        .webauthn_allowed_origins
+        .iter()
+        .any(|o| o.trim_end_matches('/') == trimmed)
+    {
+        return true;
+    }
+    if state.config.frontend_url.trim_end_matches('/') == trimmed {
+        return true;
+    }
     if state
         .config
         .cors_allowed_origins
@@ -106,12 +183,120 @@ fn random_challenge() -> String {
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Parse a `userHandle` (either base64url-encoded UTF-8 UUID string, plain UUID string, or raw 16-byte UUID).
+fn parse_user_handle_uuid(raw_handle: &str) -> Option<Uuid> {
+    let clean = raw_handle.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Ok(u) = Uuid::parse_str(clean) {
+        return Some(u);
+    }
+    if let Ok(bytes) = b64url_decode(clean) {
+        if let Ok(s) = std::str::from_utf8(&bytes) {
+            if let Ok(u) = Uuid::parse_str(s.trim()) {
+                return Some(u);
+            }
+        }
+        if bytes.len() == 16 {
+            if let Ok(u) = Uuid::from_slice(&bytes) {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+/// Lazily backfill legacy v1 `users.metadata.passkeys` entries into the indexed `webauthn_credentials` table.
+pub(crate) async fn sync_legacy_passkeys_for_user(
+    state: &AppState,
+    user: &UserRecord,
+) -> Result<Vec<WebAuthnCredentialRecord>, ApiError> {
+    let mut creds = state.store.list_webauthn_credentials(user.id).await?;
+    let Some(legacy_arr) = user.metadata.get("passkeys").and_then(Value::as_array) else {
+        return Ok(creds);
+    };
+
+    for item in legacy_arr {
+        let Some(cid) = item.get("credential_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if creds.iter().any(|c| c.credential_id == cid) {
+            continue;
+        }
+        let Some(pk_b64) = item.get("public_key").and_then(Value::as_str) else {
+            continue;
+        };
+        let (cose_alg, aaguid) = match parse_fido2_attested_credential_data(pk_b64) {
+            Ok(parsed) => (parsed.public_key.cose_alg_id() as i32, parsed.aaguid_uuid()),
+            Err(_) => (
+                -7,
+                item.get("aaguid")
+                    .and_then(Value::as_str)
+                    .unwrap_or("00000000-0000-0000-0000-000000000000")
+                    .to_string(),
+            ),
+        };
+        let sign_count = item.get("sign_count").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let device_label = item
+            .get("device_label")
+            .and_then(Value::as_str)
+            .unwrap_or("Biometric Passkey / Security Key")
+            .to_string();
+        let transports = item
+            .get("transports")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let created_at = item
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
+        let last_used_at = item
+            .get("last_used_at")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or(created_at);
+
+        let rec = WebAuthnCredentialRecord {
+            id: Uuid::new_v4(),
+            user_id: user.id,
+            credential_id: cid.to_string(),
+            public_key: pk_b64.to_string(),
+            cose_alg,
+            aaguid,
+            sign_count,
+            device_label,
+            transports,
+            backup_eligible: false,
+            backup_state: false,
+            user_verified: false,
+            attestation_format: "none".to_string(),
+            created_at,
+            last_used_at,
+        };
+        if let Ok(saved) = state.store.create_webauthn_credential(rec).await {
+            creds.push(saved);
+        }
+    }
+    Ok(creds)
+}
+
 async fn register_options(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
 ) -> Result<Json<Value>, ApiError> {
     ensure_webauthn_enabled(&state)?;
 
+    let existing_creds = sync_legacy_passkeys_for_user(&state, &principal.user).await?;
     let challenge = random_challenge();
     let uid_str = principal.user.id.to_string();
     state
@@ -127,19 +312,19 @@ async fn register_options(
         )
         .await;
 
-    let exclude: Vec<Value> = principal
-        .user
-        .metadata
-        .get("passkeys")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|pk| pk.get("credential_id").and_then(Value::as_str))
-                .map(|cid| json!({"type": "public-key", "id": cid}))
-                .collect()
+    let exclude: Vec<Value> = existing_creds
+        .iter()
+        .map(|c| {
+            let mut desc = json!({"type": "public-key", "id": c.credential_id});
+            if !c.transports.is_empty() {
+                desc["transports"] = json!(c.transports);
+            }
+            desc
         })
-        .unwrap_or_default();
+        .collect();
 
+    let resident_key = state.config.webauthn_resident_key.as_str();
+    let require_rk = resident_key == "required";
     let pk = json!({
         "rp": {
             "id": state.config.webauthn_rp_id,
@@ -151,14 +336,19 @@ async fn register_options(
             "displayName": principal.user.display_name(),
         },
         "challenge": challenge,
+        "timeout": 60000,
+        "attestation": state.config.webauthn_attestation,
         "pubKeyCredParams": [
             {"type": "public-key", "alg": -7},
             {"type": "public-key", "alg": -8},
             {"type": "public-key", "alg": -257},
+            {"type": "public-key", "alg": -35},
         ],
         "excludeCredentials": exclude,
         "authenticatorSelection": {
-            "userVerification": "preferred",
+            "residentKey": resident_key,
+            "requireResidentKey": require_rk,
+            "userVerification": state.config.webauthn_user_verification,
         },
     });
 
@@ -179,16 +369,27 @@ async fn register_verify(
 ) -> Result<Json<Value>, ApiError> {
     ensure_webauthn_enabled(&state)?;
 
-    let client_data_raw = b64url_decode(&req.client_data_json)
+    let (cd_b64, att_b64, transports_opt, supplied_cid) = if let Some(resp) = req.response {
+        (
+            resp.client_data_json,
+            resp.attestation_object,
+            resp.transports.or(req.transports),
+            req.id.or(req.raw_id).or(req.credential_id),
+        )
+    } else {
+        let cd = req
+            .client_data_json
+            .ok_or_else(|| ApiError::bad_request("Missing client_data_json."))?;
+        let att = req
+            .attestation_object
+            .ok_or_else(|| ApiError::bad_request("Missing attestation_object."))?;
+        (cd, att, req.transports, req.credential_id.or(req.id))
+    };
+
+    let client_data_raw = b64url_decode(&cd_b64)
         .map_err(|e| ApiError::bad_request(format!("Invalid clientDataJSON: {e}")))?;
     let client_data: Value = serde_json::from_slice(&client_data_raw)
         .map_err(|e| ApiError::bad_request(format!("Invalid clientDataJSON JSON: {e}")))?;
-
-    if client_data.get("type").and_then(Value::as_str) != Some("webauthn.create") {
-        return Err(ApiError::bad_request(
-            "clientDataJSON.type must be 'webauthn.create'.",
-        ));
-    }
     let challenge = client_data
         .get("challenge")
         .and_then(Value::as_str)
@@ -219,57 +420,64 @@ async fn register_verify(
         ));
     }
 
-    // Parse CBOR attestationObject -> extract authData -> verify rpIdHash + flags -> extract AttestedCredentialData
-    let att_bytes = b64url_decode(&req.attestation_object)
-        .map_err(|e| ApiError::bad_request(format!("Invalid attestationObject: {e}")))?;
-    let cbor_val: CborValue = ciborium::from_reader(att_bytes.as_slice())
-        .map_err(|e| ApiError::bad_request(format!("Invalid CBOR attestationObject: {e}")))?;
-    let auth_data = extract_cbor_auth_data(&cbor_val)
-        .ok_or_else(|| ApiError::bad_request("Missing authData in attestationObject."))?;
-    if auth_data.len() <= 37 {
-        return Err(ApiError::bad_request(
-            "authData does not contain attested credential data.",
-        ));
-    }
+    let require_uv = state.config.webauthn_user_verification == "required";
+    let verified = verify_registration_attestation(&RegistrationVerifyInput {
+        expected_rp_id: &state.config.webauthn_rp_id,
+        expected_challenge: challenge,
+        expected_origin: origin,
+        client_data_json_b64url: &cd_b64,
+        attestation_object_b64url: &att_b64,
+        require_user_verification: require_uv,
+        allow_cross_origin: state.config.webauthn_allow_cross_origin,
+    })
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
 
-    let expected_rp_hash = Sha256::digest(state.config.webauthn_rp_id.as_bytes());
-    if auth_data[..32] != expected_rp_hash[..] {
-        return Err(ApiError::bad_request(
-            "RP ID hash mismatch in attestationObject.",
-        ));
-    }
-    let flags = auth_data[32];
-    if (flags & 0x01) == 0 || (flags & 0x40) == 0 {
-        return Err(ApiError::bad_request(
-            "Authenticator did not assert UP and AT flags.",
-        ));
-    }
-    let sign_count =
-        u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
-    let att_cred_bytes = &auth_data[37..];
-    let public_key_b64 = URL_SAFE_NO_PAD.encode(att_cred_bytes);
-
-    // Validate the embedded COSE key right away using our shared compat parser
-    let parsed = parse_fido2_attested_credential_data(&public_key_b64)
-        .map_err(|e| ApiError::bad_request(format!("Unsupported or malformed COSE key: {e}")))?;
-
-    let effective_cid = req
-        .credential_id
+    let effective_cid = supplied_cid
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| parsed.credential_id_b64url());
+        .unwrap_or_else(|| verified.parsed.credential_id_b64url());
 
-    let now_iso = Utc::now().to_rfc3339();
-    let passkey_record = json!({
-        "credential_id": effective_cid,
-        "public_key": public_key_b64,
-        "device_label": req.device_label.unwrap_or_else(|| "Biometric Passkey / Security Key".to_string()),
-        "created_at": now_iso,
-        "last_used_at": now_iso,
-        "sign_count": sign_count,
-        "transports": req.transports.unwrap_or_else(|| vec!["internal".into(), "hybrid".into(), "usb".into()]),
-        "aaguid": format_aaguid_uuid(&parsed.aaguid),
-    });
+    let now = Utc::now();
+    let transports = transports_opt
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| vec!["internal".into(), "hybrid".into(), "usb".into()]);
+    let device_label = req
+        .device_label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Biometric Passkey / Security Key".to_string());
 
+    let record = state
+        .store
+        .create_webauthn_credential(WebAuthnCredentialRecord {
+            id: Uuid::new_v4(),
+            user_id: principal.user.id,
+            credential_id: effective_cid.clone(),
+            public_key: verified.public_key_b64url.clone(),
+            cose_alg: verified.parsed.public_key.cose_alg_id() as i32,
+            aaguid: verified.parsed.aaguid_uuid(),
+            sign_count: verified.sign_count,
+            device_label,
+            transports,
+            backup_eligible: verified.flags.be,
+            backup_state: verified.flags.bs,
+            user_verified: verified.flags.uv,
+            attestation_format: verified.attestation_format.clone(),
+            created_at: now,
+            last_used_at: now,
+        })
+        .await
+        .map_err(|e| match e {
+            AuthNZError::Conflict(msg) => ApiError::custom(
+                StatusCode::CONFLICT,
+                "CREDENTIAL_ALREADY_REGISTERED",
+                "Credential Already Registered",
+                msg,
+            ),
+            other => ApiError::from_core(other),
+        })?;
+
+    // Keep legacy `metadata.passkeys` synchronized for v1 consumers
+    let passkey_json = record.to_public_json();
     let mut meta = principal
         .user
         .metadata
@@ -281,10 +489,12 @@ async fn register_verify(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    passkeys.push(passkey_record.clone());
+    passkeys
+        .retain(|p| p.get("credential_id").and_then(Value::as_str) != Some(effective_cid.as_str()));
+    passkeys.push(passkey_json.clone());
     meta.insert("passkeys".into(), Value::Array(passkeys));
 
-    state
+    let _ = state
         .store
         .update_user(
             principal.user.id,
@@ -293,7 +503,7 @@ async fn register_verify(
                 ..Default::default()
             },
         )
-        .await?;
+        .await;
     state
         .cache
         .invalidate_user_cache(principal.user.id, true)
@@ -305,20 +515,38 @@ async fn register_verify(
             workspace_id: None,
             event_type: "WEBAUTHN_PASSKEY_REGISTERED".into(),
             severity: "INFO".into(),
-            subject_id: Some(uid_str),
+            subject_id: Some(uid_str.clone()),
             action: Some("webauthn_register".into()),
             resource: Some("auth/webauthn".into()),
             reason: None,
             ip_address: Some(client_ip_from_headers(&headers)),
             user_agent: None,
-            metadata: json!({"credential_id": effective_cid}),
+            metadata: json!({
+                "credential_id": effective_cid,
+                "cose_alg": record.cose_alg,
+                "backup_eligible": record.backup_eligible,
+                "attestation_format": record.attestation_format,
+            }),
         })
         .await;
+
+    crate::webhooks::emit_event(
+        &state,
+        "user.passkey_registered",
+        json!({
+            "user_id": uid_str,
+            "credential_id": record.credential_id,
+            "cose_alg": record.cose_alg,
+            "device_label": record.device_label,
+            "backup_eligible": record.backup_eligible,
+        }),
+    )
+    .await;
 
     Ok(Json(json!({
         "status": "SUCCESS",
         "message": "Passkey registered successfully.",
-        "passkey": passkey_record,
+        "passkey": passkey_json,
     })))
 }
 
@@ -334,16 +562,13 @@ async fn auth_options(
     if let Some(ident) = req.identifier.as_deref().filter(|s| !s.trim().is_empty()) {
         if let Some(user) = state.get_user_by_identifier_cached(ident).await? {
             user_id = Some(user.id.to_string());
-            if let Some(pks) = user.metadata.get("passkeys").and_then(Value::as_array) {
-                for pk in pks {
-                    if let Some(cid) = pk.get("credential_id").and_then(Value::as_str) {
-                        let mut desc = json!({"type": "public-key", "id": cid});
-                        if let Some(transports) = pk.get("transports") {
-                            desc["transports"] = transports.clone();
-                        }
-                        allow_creds.push(desc);
-                    }
+            let creds = sync_legacy_passkeys_for_user(&state, &user).await?;
+            for c in creds {
+                let mut desc = json!({"type": "public-key", "id": c.credential_id});
+                if !c.transports.is_empty() {
+                    desc["transports"] = json!(c.transports);
                 }
+                allow_creds.push(desc);
             }
         }
     }
@@ -364,9 +589,10 @@ async fn auth_options(
 
     let pk = json!({
         "challenge": challenge,
+        "timeout": 60000,
         "rpId": state.config.webauthn_rp_id,
         "allowCredentials": allow_creds,
-        "userVerification": "preferred",
+        "userVerification": state.config.webauthn_user_verification,
     });
     let mut options = pk.as_object().cloned().unwrap_or_default();
     options.insert("publicKey".into(), pk);
@@ -385,44 +611,40 @@ async fn auth_verify(
     ensure_webauthn_enabled(&state)?;
     let client_ip = client_ip_from_headers(&headers);
 
-    // 1. Resolve user by identifier or credential_id scan
-    let mut user_opt =
-        if let Some(ident) = req.identifier.as_deref().filter(|s| !s.trim().is_empty()) {
-            state.get_user_by_identifier_cached(ident).await?
-        } else {
-            None
-        };
-
-    if user_opt.is_none() {
-        let all_users = state.store.list_users(Some(true), None).await?;
-        for u in all_users {
-            if u.metadata
-                .get("passkeys")
-                .and_then(Value::as_array)
-                .is_some_and(|pks| {
-                    pks.iter().any(|pk| {
-                        pk.get("credential_id").and_then(Value::as_str)
-                            == Some(req.credential_id.as_str())
-                    })
-                })
-            {
-                user_opt = Some(u);
-                break;
-            }
-        }
-    }
-
-    let Some(user) = user_opt else {
-        return Err(ApiError::unauthorized(
-            "No account found matching this passkey.",
-        ));
+    let (cd_b64, ad_b64, sig_b64, credential_id, user_handle) = if let Some(resp) = req.response {
+        let cid = req
+            .id
+            .or(req.raw_id)
+            .or(req.credential_id)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ApiError::unauthorized("Missing credential id."))?;
+        (
+            resp.client_data_json,
+            resp.authenticator_data,
+            resp.signature,
+            cid,
+            resp.user_handle.or(req.user_handle),
+        )
+    } else {
+        let cd = req
+            .client_data_json
+            .ok_or_else(|| ApiError::unauthorized("Missing client_data_json."))?;
+        let ad = req
+            .authenticator_data
+            .ok_or_else(|| ApiError::unauthorized("Missing authenticator_data."))?;
+        let sig = req
+            .signature
+            .ok_or_else(|| ApiError::unauthorized("Missing signature."))?;
+        let cid = req
+            .credential_id
+            .or(req.id)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ApiError::unauthorized("Missing credential_id."))?;
+        (cd, ad, sig, cid, req.user_handle)
     };
-    if !user.is_active {
-        return Err(ApiError::unauthorized("User account is inactive."));
-    }
 
-    // 2. Parse clientDataJSON & consume challenge
-    let cd_raw = b64url_decode(&req.client_data_json)
+    // 1. Parse clientDataJSON & consume challenge BEFORE user/credential lookup
+    let cd_raw = b64url_decode(&cd_b64)
         .map_err(|e| ApiError::unauthorized(format!("Invalid clientDataJSON: {e}")))?;
     let cd: Value = serde_json::from_slice(&cd_raw)
         .map_err(|e| ApiError::unauthorized(format!("Invalid clientDataJSON: {e}")))?;
@@ -452,45 +674,87 @@ async fn auth_verify(
             "Invalid or expired WebAuthn authentication challenge.",
         ));
     }
+    let expected_session_uid = session
+        .get("user_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok());
 
-    // 3. Locate matching passkey & cryptographically verify signature + sign counter
-    let mut meta = user.metadata.as_object().cloned().unwrap_or_default();
-    let mut passkeys = meta
-        .get("passkeys")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    // 2. O(1) indexed credential lookup with transparent v1 metadata backfill fallback
+    let mut cred_opt = state
+        .store
+        .get_webauthn_credential_by_id(&credential_id)
+        .await?;
 
-    let Some(idx) = passkeys.iter().position(|pk| {
-        pk.get("credential_id").and_then(Value::as_str) == Some(req.credential_id.as_str())
-    }) else {
+    if cred_opt.is_none() {
+        // Fallback for unmigrated v1 legacy passkeys when user_handle, session uid, or identifier is available
+        let candidate_user = if let Some(uid) = expected_session_uid {
+            state.get_user_cached(uid).await?
+        } else if let Some(uh) = user_handle.as_deref().and_then(parse_user_handle_uuid) {
+            state.get_user_cached(uh).await?
+        } else if let Some(ident) = req.identifier.as_deref().filter(|s| !s.trim().is_empty()) {
+            state.get_user_by_identifier_cached(ident).await?
+        } else {
+            None
+        };
+        if let Some(u) = candidate_user {
+            let migrated = sync_legacy_passkeys_for_user(&state, &u).await?;
+            cred_opt = migrated
+                .into_iter()
+                .find(|c| c.credential_id == credential_id);
+        }
+    }
+
+    let Some(cred) = cred_opt else {
         return Err(ApiError::unauthorized(
-            "Credential ID not registered for this account.",
+            "No account found matching this passkey.",
         ));
     };
 
-    let pk_b64 = passkeys[idx]
-        .get("public_key")
-        .and_then(Value::as_str)
-        .ok_or_else(|| ApiError::unauthorized("Missing public key on passkey record."))?;
-    let stored_counter = passkeys[idx]
-        .get("sign_count")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
+    // Enforce challenge user_id and userHandle bindings if present
+    if let Some(sess_uid) = expected_session_uid {
+        if cred.user_id != sess_uid {
+            return Err(ApiError::unauthorized(
+                "Passkey credential does not match the challenged account.",
+            ));
+        }
+    }
+    if let Some(ref raw_uh) = user_handle {
+        if let Some(uh_uid) = parse_user_handle_uuid(raw_uh) {
+            if uh_uid != cred.user_id {
+                return Err(ApiError::unauthorized(
+                    "Passkey userHandle does not match the registered credential owner.",
+                ));
+            }
+        }
+    }
 
-    let parsed = parse_fido2_attested_credential_data(pk_b64).map_err(ApiError::from_core)?;
+    let Some(user) = state.get_user_cached(cred.user_id).await? else {
+        return Err(ApiError::unauthorized(
+            "No account found matching this passkey.",
+        ));
+    };
+    if !user.is_active {
+        return Err(ApiError::unauthorized("User account is inactive."));
+    }
 
-    let new_counter = verify_legacy_assertion(
+    // 3. Cryptographically verify WebAuthn Level 3 assertion (ES256 / EdDSA / RS256 / ES384)
+    let parsed =
+        parse_fido2_attested_credential_data(&cred.public_key).map_err(ApiError::from_core)?;
+    let require_uv = state.config.webauthn_user_verification == "required";
+
+    let verified = verify_assertion(
         &parsed,
         &LegacyAssertionInput {
-            stored_counter,
+            stored_counter: cred.sign_count,
             expected_rp_id: &state.config.webauthn_rp_id,
             expected_challenge: challenge,
             expected_origin: origin,
-            client_data_json_b64url: &req.client_data_json,
-            authenticator_data_b64url: &req.authenticator_data,
-            signature_b64url: &req.signature,
+            client_data_json_b64url: &cd_b64,
+            authenticator_data_b64url: &ad_b64,
+            signature_b64url: &sig_b64,
         },
+        require_uv,
+        state.config.webauthn_allow_cross_origin,
     )
     .map_err(|e| {
         if matches!(e, AuthNZError::WebAuthnCloneDetected(_)) {
@@ -501,20 +765,39 @@ async fn auth_verify(
         ApiError::from_core(e)
     })?;
 
-    passkeys[idx]["sign_count"] = json!(new_counter);
-    passkeys[idx]["last_used_at"] = json!(Utc::now().to_rfc3339());
-    meta.insert("passkeys".into(), Value::Array(passkeys));
-
     state
         .store
-        .update_user(
-            user.id,
-            UpdateUserInput {
-                metadata: Some(Value::Object(meta)),
-                ..Default::default()
-            },
+        .update_webauthn_credential_usage(
+            &cred.credential_id,
+            verified.new_counter,
+            verified.flags.bs,
+            verified.flags.uv,
         )
         .await?;
+
+    // Sync counter in legacy metadata.passkeys if present
+    if let Some(mut meta) = user.metadata.as_object().cloned() {
+        if let Some(pks) = meta.get_mut("passkeys").and_then(Value::as_array_mut) {
+            if let Some(entry) = pks.iter_mut().find(|p| {
+                p.get("credential_id").and_then(Value::as_str) == Some(credential_id.as_str())
+            }) {
+                entry["sign_count"] = json!(verified.new_counter);
+                entry["backup_state"] = json!(verified.flags.bs);
+                entry["user_verified"] = json!(verified.flags.uv);
+                entry["last_used_at"] = json!(Utc::now().to_rfc3339());
+                let _ = state
+                    .store
+                    .update_user(
+                        user.id,
+                        UpdateUserInput {
+                            metadata: Some(Value::Object(meta)),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
+        }
+    }
     state.cache.invalidate_user_cache(user.id, true).await;
 
     let uid_str = user.id.to_string();
@@ -556,9 +839,27 @@ async fn auth_verify(
             reason: None,
             ip_address: Some(client_ip),
             user_agent: None,
-            metadata: json!({"method": "webauthn_passkey", "credential_id": req.credential_id}),
+            metadata: json!({
+                "method": "webauthn_passkey",
+                "credential_id": credential_id,
+                "user_verified": verified.flags.uv,
+                "backup_state": verified.flags.bs,
+            }),
         })
         .await;
+
+    crate::webhooks::emit_event(
+        &state,
+        "user.login",
+        json!({
+            "user_id": uid_str,
+            "email": user.email,
+            "method": "webauthn_passkey",
+            "credential_id": credential_id,
+            "user_verified": verified.flags.uv,
+        }),
+    )
+    .await;
 
     let mut resp = (
         StatusCode::OK,
@@ -588,13 +889,8 @@ async fn list_credentials(
     principal: AuthPrincipal,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let passkeys = principal
-        .user
-        .metadata
-        .get("passkeys")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let creds = sync_legacy_passkeys_for_user(&state, &principal.user).await?;
+    let passkeys: Vec<Value> = creds.iter().map(|c| c.to_public_json()).collect();
     let payload = json!({
         "status": "SUCCESS",
         "count": passkeys.len(),
@@ -608,42 +904,47 @@ async fn list_credentials(
     ))
 }
 
-async fn delete_credential(
+async fn rename_credential(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
     Path(credential_id): Path<String>,
+    ValidatedJson(req): ValidatedJson<RenameCredentialRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    let mut meta = principal
-        .user
-        .metadata
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
-    let passkeys = meta
-        .get("passkeys")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let before = passkeys.len();
-    let filtered: Vec<Value> = passkeys
-        .into_iter()
-        .filter(|p| p.get("credential_id").and_then(Value::as_str) != Some(credential_id.as_str()))
-        .collect();
-    if filtered.len() == before {
-        return Err(ApiError::not_found("Passkey not found."));
+    let label = req.device_label.trim();
+    if label.is_empty() || label.len() > 255 {
+        return Err(ApiError::bad_request(
+            "device_label must be between 1 and 255 characters.",
+        ));
     }
-    meta.insert("passkeys".into(), Value::Array(filtered));
 
-    state
+    let _ = sync_legacy_passkeys_for_user(&state, &principal.user).await?;
+    let Some(updated) = state
         .store
-        .update_user(
-            principal.user.id,
-            UpdateUserInput {
-                metadata: Some(Value::Object(meta)),
-                ..Default::default()
-            },
-        )
-        .await?;
+        .rename_webauthn_credential(principal.user.id, &credential_id, label)
+        .await?
+    else {
+        return Err(ApiError::not_found("Passkey not found."));
+    };
+
+    if let Some(mut meta) = principal.user.metadata.as_object().cloned() {
+        if let Some(pks) = meta.get_mut("passkeys").and_then(Value::as_array_mut) {
+            if let Some(entry) = pks.iter_mut().find(|p| {
+                p.get("credential_id").and_then(Value::as_str) == Some(credential_id.as_str())
+            }) {
+                entry["device_label"] = json!(label);
+                let _ = state
+                    .store
+                    .update_user(
+                        principal.user.id,
+                        UpdateUserInput {
+                            metadata: Some(Value::Object(meta)),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+            }
+        }
+    }
     state
         .cache
         .invalidate_user_cache(principal.user.id, true)
@@ -651,34 +952,95 @@ async fn delete_credential(
 
     Ok(Json(json!({
         "status": "SUCCESS",
-        "message": "Passkey removed successfully.",
+        "passkey": updated.to_public_json(),
     })))
 }
 
-fn extract_cbor_auth_data(val: &CborValue) -> Option<Vec<u8>> {
-    let CborValue::Map(entries) = val else {
-        return None;
-    };
-    for (k, v) in entries {
-        if let CborValue::Text(key) = k {
-            if key == "authData" {
-                if let CborValue::Bytes(bytes) = v {
-                    return Some(bytes.clone());
-                }
-            }
+async fn delete_credential(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    Path(credential_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let creds = sync_legacy_passkeys_for_user(&state, &principal.user).await?;
+    if !creds.iter().any(|c| c.credential_id == credential_id) {
+        return Err(ApiError::not_found("Passkey not found."));
+    }
+
+    // Lockout protection: refuse to remove a passwordless user's sole remaining sign-in method
+    let remaining_passkeys = creds.len().saturating_sub(1);
+    if remaining_passkeys == 0 && !principal.user.has_password() {
+        let linked_identities = state.store.list_user_identities(principal.user.id).await?;
+        if linked_identities.is_empty() {
+            return Err(ApiError::custom(
+                StatusCode::BAD_REQUEST,
+                "CANNOT_UNLINK_LAST_IDENTITY",
+                "Cannot Remove Last Passkey",
+                "Cannot remove your only sign-in method. Set a password, link an OAuth provider, or register another passkey first.",
+            ));
         }
     }
-    None
-}
 
-fn format_aaguid_uuid(bytes: &[u8; 16]) -> String {
-    let h = hex::encode(bytes);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &h[0..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..32]
+    state
+        .store
+        .delete_webauthn_credential(principal.user.id, &credential_id)
+        .await?;
+
+    // Clean up legacy metadata.passkeys
+    let mut meta = principal
+        .user
+        .metadata
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(pks) = meta.get_mut("passkeys").and_then(Value::as_array_mut) {
+        pks.retain(|p| {
+            p.get("credential_id").and_then(Value::as_str) != Some(credential_id.as_str())
+        });
+        let _ = state
+            .store
+            .update_user(
+                principal.user.id,
+                UpdateUserInput {
+                    metadata: Some(Value::Object(meta)),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+    state
+        .cache
+        .invalidate_user_cache(principal.user.id, true)
+        .await;
+
+    let _ = state
+        .store
+        .record_audit(NewAuditEvent {
+            workspace_id: None,
+            event_type: "WEBAUTHN_PASSKEY_REMOVED".into(),
+            severity: "WARNING".into(),
+            subject_id: Some(principal.user.id.to_string()),
+            action: Some("webauthn_delete".into()),
+            resource: Some("auth/webauthn".into()),
+            reason: None,
+            ip_address: Some(client_ip_from_headers(&headers)),
+            user_agent: None,
+            metadata: json!({"credential_id": credential_id}),
+        })
+        .await;
+
+    crate::webhooks::emit_event(
+        &state,
+        "user.passkey_removed",
+        json!({
+            "user_id": principal.user.id.to_string(),
+            "credential_id": credential_id,
+        }),
     )
+    .await;
+
+    Ok(Json(json!({
+        "status": "SUCCESS",
+        "message": "Passkey removed successfully.",
+    })))
 }

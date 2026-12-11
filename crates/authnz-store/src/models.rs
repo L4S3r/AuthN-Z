@@ -58,7 +58,7 @@ impl UserRecord {
 
     pub fn passkey_count(&self) -> usize {
         self.metadata
-            .get("webauthn_credentials")
+            .get("passkeys")
             .and_then(Value::as_array)
             .map_or(0, Vec::len)
     }
@@ -342,6 +342,47 @@ impl UserIdentityRecord {
             "provider_user_id": self.provider_user_id,
             "email": self.email,
             "profile": self.profile,
+            "created_at": self.created_at.to_rfc3339(),
+            "last_used_at": self.last_used_at.to_rfc3339(),
+        })
+    }
+}
+
+/// First-class indexed WebAuthn Level 3 passkey credential record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebAuthnCredentialRecord {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub credential_id: String,
+    pub public_key: String,
+    pub cose_alg: i32,
+    pub aaguid: String,
+    pub sign_count: u32,
+    pub device_label: String,
+    pub transports: Vec<String>,
+    pub backup_eligible: bool,
+    pub backup_state: bool,
+    pub user_verified: bool,
+    pub attestation_format: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: DateTime<Utc>,
+}
+
+impl WebAuthnCredentialRecord {
+    pub fn to_public_json(&self) -> Value {
+        serde_json::json!({
+            "id": self.id.to_string(),
+            "credential_id": self.credential_id,
+            "public_key": self.public_key,
+            "cose_alg": self.cose_alg,
+            "aaguid": self.aaguid,
+            "sign_count": self.sign_count,
+            "device_label": self.device_label,
+            "transports": self.transports,
+            "backup_eligible": self.backup_eligible,
+            "backup_state": self.backup_state,
+            "user_verified": self.user_verified,
+            "attestation_format": self.attestation_format,
             "created_at": self.created_at.to_rfc3339(),
             "last_used_at": self.last_used_at.to_rfc3339(),
         })

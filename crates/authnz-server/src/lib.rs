@@ -1078,4 +1078,275 @@ mod tests {
             .unwrap();
         assert_eq!(unlink_alice.status(), 200);
     }
+
+    #[tokio::test]
+    async fn webauthn_level3_browser_payload_synced_counter_rename_and_lockout() {
+        use ciborium::Value as CborValue;
+        use ed25519_dalek::{Signer as _, SigningKey as EdSigningKey};
+        use sha2::{Digest, Sha256};
+
+        let mut cfg = test_ed25519_config(3600);
+        cfg.webauthn_rp_id = "localhost".to_string();
+        cfg.frontend_url = "http://localhost:3000".to_string();
+        cfg.webauthn_allowed_origins = vec!["android:apk-key-hash:test_android_hash".to_string()];
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        // Passwordless user (`password_set: false`) to also exercise last-passkey lockout guard
+        let user = state
+            .store
+            .create_user(authnz_store::CreateUserInput {
+                username: "passkey_l3".into(),
+                email: "passkey_l3@example.com".into(),
+                hashed_password: "unusable_random_hash".into(),
+                is_active: true,
+                roles: vec!["viewer".into()],
+                metadata: json!({"password_set": false}),
+            })
+            .await
+            .unwrap();
+        let token = state
+            .jwt
+            .read()
+            .await
+            .create_access_token(&user.id.to_string(), None, 900)
+            .unwrap();
+
+        let opts_resp: Value = client
+            .post(format!("{base}/auth/webauthn/register/options"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let challenge = opts_resp["options"]["challenge"].as_str().unwrap();
+        assert_eq!(
+            opts_resp["options"]["authenticatorSelection"]["residentKey"],
+            json!("preferred")
+        );
+
+        // Build EdDSA (-8) synced passkey (UP|UV|BE|BS|AT = 0x5d) with Android origin + packed self-attestation
+        let ed_sk = EdSigningKey::generate(&mut rand::rngs::OsRng);
+        let ed_pk = ed_sk.verifying_key().to_bytes().to_vec();
+        let mut cose_bytes = Vec::new();
+        ciborium::into_writer(
+            &CborValue::Map(vec![
+                (CborValue::Integer(1.into()), CborValue::Integer(1.into())),
+                (
+                    CborValue::Integer(3.into()),
+                    CborValue::Integer((-8).into()),
+                ),
+                (
+                    CborValue::Integer((-1).into()),
+                    CborValue::Integer(6.into()),
+                ),
+                (CborValue::Integer((-2).into()), CborValue::Bytes(ed_pk)),
+            ]),
+            &mut cose_bytes,
+        )
+        .unwrap();
+        let cid_bytes = b"l3_synced_ed25519_cred";
+        let cid_b64 = URL_SAFE_NO_PAD.encode(cid_bytes);
+        let mut auth_data = Sha256::digest(b"localhost").to_vec();
+        auth_data.push(0x01 | 0x04 | 0x08 | 0x10 | 0x40);
+        auth_data.extend_from_slice(&0u32.to_be_bytes());
+        auth_data.extend_from_slice(&[0xaa; 16]);
+        auth_data.extend_from_slice(&(cid_bytes.len() as u16).to_be_bytes());
+        auth_data.extend_from_slice(cid_bytes);
+        auth_data.extend_from_slice(&cose_bytes);
+
+        let reg_cd = json!({
+            "type": "webauthn.create",
+            "challenge": challenge,
+            "origin": "android:apk-key-hash:test_android_hash",
+            "crossOrigin": false,
+        })
+        .to_string();
+        let mut att_signed = auth_data.clone();
+        att_signed.extend_from_slice(&Sha256::digest(reg_cd.as_bytes()));
+        let att_sig = ed_sk.sign(&att_signed).to_bytes().to_vec();
+
+        let mut att_obj = Vec::new();
+        ciborium::into_writer(
+            &CborValue::Map(vec![
+                (
+                    CborValue::Text("fmt".into()),
+                    CborValue::Text("packed".into()),
+                ),
+                (
+                    CborValue::Text("authData".into()),
+                    CborValue::Bytes(auth_data),
+                ),
+                (
+                    CborValue::Text("attStmt".into()),
+                    CborValue::Map(vec![
+                        (
+                            CborValue::Text("alg".into()),
+                            CborValue::Integer((-8).into()),
+                        ),
+                        (CborValue::Text("sig".into()), CborValue::Bytes(att_sig)),
+                    ]),
+                ),
+            ]),
+            &mut att_obj,
+        )
+        .unwrap();
+
+        // Standard W3C nested browser PublicKeyCredential registration payload
+        let reg_payload = json!({
+            "id": cid_b64,
+            "rawId": cid_b64,
+            "device_label": "Android Synced Key",
+            "response": {
+                "clientDataJSON": URL_SAFE_NO_PAD.encode(reg_cd.as_bytes()),
+                "attestationObject": URL_SAFE_NO_PAD.encode(&att_obj),
+                "transports": ["internal", "hybrid"],
+            }
+        });
+        let reg_res = client
+            .post(format!("{base}/auth/webauthn/register/verify"))
+            .bearer_auth(&token)
+            .json(&reg_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg_res.status(), 200);
+        let reg_json: Value = reg_res.json().await.unwrap();
+        assert_eq!(reg_json["passkey"]["cose_alg"], json!(-8));
+        assert_eq!(reg_json["passkey"]["backup_eligible"], json!(true));
+        assert_eq!(reg_json["passkey"]["backup_state"], json!(true));
+        assert_eq!(reg_json["passkey"]["attestation_format"], json!("packed"));
+
+        // Re-registering the same credential_id must fail with 409 CREDENTIAL_ALREADY_REGISTERED
+        let opts2: Value = client
+            .post(format!("{base}/auth/webauthn/register/options"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ch2 = opts2["options"]["challenge"].as_str().unwrap();
+        let reg_cd2 = json!({
+            "type": "webauthn.create",
+            "challenge": ch2,
+            "origin": "http://localhost:3000",
+        })
+        .to_string();
+        let mut att_obj2 = Vec::new();
+        let mut ad2 = Sha256::digest(b"localhost").to_vec();
+        ad2.push(0x01 | 0x40);
+        ad2.extend_from_slice(&0u32.to_be_bytes());
+        ad2.extend_from_slice(&[0xaa; 16]);
+        ad2.extend_from_slice(&(cid_bytes.len() as u16).to_be_bytes());
+        ad2.extend_from_slice(cid_bytes);
+        ad2.extend_from_slice(&cose_bytes);
+        ciborium::into_writer(
+            &CborValue::Map(vec![
+                (
+                    CborValue::Text("fmt".into()),
+                    CborValue::Text("none".into()),
+                ),
+                (CborValue::Text("authData".into()), CborValue::Bytes(ad2)),
+                (CborValue::Text("attStmt".into()), CborValue::Map(vec![])),
+            ]),
+            &mut att_obj2,
+        )
+        .unwrap();
+        let dup_res = client
+            .post(format!("{base}/auth/webauthn/register/verify"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "id": cid_b64,
+                "response": {
+                    "clientDataJSON": URL_SAFE_NO_PAD.encode(reg_cd2.as_bytes()),
+                    "attestationObject": URL_SAFE_NO_PAD.encode(&att_obj2),
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_res.status(), 409);
+        assert_eq!(
+            dup_res.json::<Value>().await.unwrap()["code"],
+            json!("CREDENTIAL_ALREADY_REGISTERED")
+        );
+
+        // TWO consecutive discoverable (usernameless) logins with sign_count=0 must BOTH succeed!
+        let user_handle_b64 = URL_SAFE_NO_PAD.encode(user.id.to_string().as_bytes());
+        for _ in 0..2 {
+            let ao: Value = client
+                .post(format!("{base}/auth/webauthn/authenticate/options"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let auth_ch = ao["options"]["challenge"].as_str().unwrap();
+            let assert_cd = json!({
+                "type": "webauthn.get",
+                "challenge": auth_ch,
+                "origin": "http://localhost:3000",
+            })
+            .to_string();
+            let mut assert_ad = Sha256::digest(b"localhost").to_vec();
+            assert_ad.push(0x01 | 0x04 | 0x08 | 0x10);
+            assert_ad.extend_from_slice(&0u32.to_be_bytes());
+            let mut signed = assert_ad.clone();
+            signed.extend_from_slice(&Sha256::digest(assert_cd.as_bytes()));
+            let sig = ed_sk.sign(&signed).to_bytes();
+
+            let av = client
+                .post(format!("{base}/auth/webauthn/authenticate/verify"))
+                .json(&json!({
+                    "id": cid_b64,
+                    "response": {
+                        "clientDataJSON": URL_SAFE_NO_PAD.encode(assert_cd.as_bytes()),
+                        "authenticatorData": URL_SAFE_NO_PAD.encode(&assert_ad),
+                        "signature": URL_SAFE_NO_PAD.encode(sig),
+                        "userHandle": user_handle_b64,
+                    }
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(av.status(), 200);
+            assert_eq!(
+                av.json::<Value>().await.unwrap()["user_id"],
+                json!(user.id.to_string())
+            );
+        }
+
+        // Rename passkey via PATCH
+        let ren = client
+            .patch(format!("{base}/auth/webauthn/credentials/{cid_b64}"))
+            .bearer_auth(&token)
+            .json(&json!({ "device_label": "Pixel 9 Pro" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ren.status(), 200);
+        assert_eq!(
+            ren.json::<Value>().await.unwrap()["passkey"]["device_label"],
+            json!("Pixel 9 Pro")
+        );
+
+        // Passwordless user with 1 passkey & 0 OAuth links cannot delete sole passkey (400 lockout guard)
+        let del_blocked = client
+            .delete(format!("{base}/auth/webauthn/credentials/{cid_b64}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_blocked.status(), 400);
+        assert_eq!(
+            del_blocked.json::<Value>().await.unwrap()["code"],
+            json!("CANNOT_UNLINK_LAST_IDENTITY")
+        );
+    }
 }

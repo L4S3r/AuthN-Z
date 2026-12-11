@@ -11,7 +11,8 @@ use crate::models::{
     AuditLogRecord, AuditQuery, CreateUserInput, DbStats, NewAuditEvent, OtpVerifyOutcome,
     PasswordResetRecord, ServiceClientRecord, SigningKeyRecord, TrustedDeviceRecord,
     UpdateUserInput, UserIdentityRecord, UserRecord, VerificationTokenRecord,
-    WebhookEndpointRecord, WebhookOutboxRecord, WorkspaceMemberRecord, WorkspaceRecord,
+    WebAuthnCredentialRecord, WebhookEndpointRecord, WebhookOutboxRecord, WorkspaceMemberRecord,
+    WorkspaceRecord,
 };
 use crate::traits::IdentityStore;
 
@@ -29,6 +30,7 @@ struct MemoryData {
     webhook_outbox: Vec<WebhookOutboxRecord>,
     verification_tokens: Vec<VerificationTokenRecord>,
     user_identities: Vec<UserIdentityRecord>,
+    webauthn_credentials: Vec<WebAuthnCredentialRecord>,
 }
 
 /// Thread-safe in-memory `IdentityStore` for fast tests and zero-DB local contract runs.
@@ -136,6 +138,7 @@ impl IdentityStore for MemoryStore {
         if removed {
             g.verification_tokens.retain(|t| t.user_id != Some(id));
             g.user_identities.retain(|i| i.user_id != id);
+            g.webauthn_credentials.retain(|c| c.user_id != id);
         }
         Ok(removed)
     }
@@ -353,6 +356,97 @@ impl IdentityStore for MemoryStore {
                 .position(|i| i.user_id == user_id && i.provider == clean_provider)
         };
         Ok(idx.map(|pos| g.user_identities.remove(pos)))
+    }
+
+    async fn create_webauthn_credential(
+        &self,
+        record: WebAuthnCredentialRecord,
+    ) -> Result<WebAuthnCredentialRecord> {
+        let mut g = self.inner.write().await;
+        if g.webauthn_credentials
+            .iter()
+            .any(|c| c.credential_id == record.credential_id)
+        {
+            return Err(AuthNZError::Conflict(
+                "This passkey credential is already registered.".into(),
+            ));
+        }
+        g.webauthn_credentials.push(record.clone());
+        Ok(record)
+    }
+
+    async fn get_webauthn_credential_by_id(
+        &self,
+        credential_id: &str,
+    ) -> Result<Option<WebAuthnCredentialRecord>> {
+        let g = self.inner.read().await;
+        Ok(g.webauthn_credentials
+            .iter()
+            .find(|c| c.credential_id == credential_id)
+            .cloned())
+    }
+
+    async fn list_webauthn_credentials(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Vec<WebAuthnCredentialRecord>> {
+        let g = self.inner.read().await;
+        let mut out: Vec<WebAuthnCredentialRecord> = g
+            .webauthn_credentials
+            .iter()
+            .filter(|c| c.user_id == user_id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|c| c.created_at);
+        Ok(out)
+    }
+
+    async fn update_webauthn_credential_usage(
+        &self,
+        credential_id: &str,
+        new_sign_count: u32,
+        backup_state: bool,
+        user_verified: bool,
+    ) -> Result<bool> {
+        let mut g = self.inner.write().await;
+        let Some(rec) = g
+            .webauthn_credentials
+            .iter_mut()
+            .find(|c| c.credential_id == credential_id)
+        else {
+            return Ok(false);
+        };
+        rec.sign_count = new_sign_count;
+        rec.backup_state = backup_state;
+        rec.user_verified = user_verified;
+        rec.last_used_at = Utc::now();
+        Ok(true)
+    }
+
+    async fn rename_webauthn_credential(
+        &self,
+        user_id: Uuid,
+        credential_id: &str,
+        device_label: &str,
+    ) -> Result<Option<WebAuthnCredentialRecord>> {
+        let mut g = self.inner.write().await;
+        let Some(rec) = g
+            .webauthn_credentials
+            .iter_mut()
+            .find(|c| c.user_id == user_id && c.credential_id == credential_id)
+        else {
+            return Ok(None);
+        };
+        rec.device_label = device_label.to_string();
+        Ok(Some(rec.clone()))
+    }
+
+    async fn delete_webauthn_credential(&self, user_id: Uuid, credential_id: &str) -> Result<bool> {
+        let mut g = self.inner.write().await;
+        let before = g.webauthn_credentials.len();
+        g.webauthn_credentials
+            .retain(|c| !(c.user_id == user_id && c.credential_id == credential_id));
+        Ok(g.webauthn_credentials.len() < before)
     }
 
     async fn create_password_reset_token(
