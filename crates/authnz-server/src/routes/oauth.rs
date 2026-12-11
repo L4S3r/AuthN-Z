@@ -48,7 +48,7 @@ struct ExchangeRequest {
     redirect_uri: Option<String>,
 }
 
-fn configured_providers(state: &AppState) -> Vec<String> {
+pub(crate) fn configured_providers(state: &AppState) -> Vec<String> {
     let mut out = Vec::new();
     if state.config.google_client_id.is_some() && state.config.google_client_secret.is_some() {
         out.push("google".to_string());
@@ -63,7 +63,7 @@ fn configured_providers(state: &AppState) -> Vec<String> {
     out
 }
 
-fn generate_pkce() -> (String, String) {
+pub(crate) fn generate_pkce() -> (String, String) {
     let mut raw = [0u8; 64];
     OsRng.fill_bytes(&mut raw);
     let verifier = URL_SAFE_NO_PAD.encode(raw);
@@ -71,7 +71,7 @@ fn generate_pkce() -> (String, String) {
     (verifier, challenge)
 }
 
-fn random_state() -> String {
+pub(crate) fn random_state() -> String {
     let mut raw = [0u8; 32];
     OsRng.fill_bytes(&mut raw);
     URL_SAFE_NO_PAD.encode(raw)
@@ -81,7 +81,7 @@ fn pct(s: &str) -> String {
     utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
 }
 
-fn resolve_target_origin(state: &AppState, candidate: Option<&str>) -> String {
+pub(crate) fn resolve_target_origin(state: &AppState, candidate: Option<&str>) -> String {
     if let Some(raw) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = raw.trim_end_matches('/').to_lowercase();
         if state
@@ -94,6 +94,42 @@ fn resolve_target_origin(state: &AppState, candidate: Option<&str>) -> String {
         }
     }
     state.config.frontend_url.trim_end_matches('/').to_string()
+}
+
+pub(crate) fn build_provider_auth_url(
+    state: &AppState,
+    prov: &str,
+    redirect_uri: &str,
+    oauth_state: &str,
+    challenge: &str,
+) -> Result<String, ApiError> {
+    match prov {
+        "google" => {
+            let cid = state.config.google_client_id.as_deref().unwrap_or("");
+            Ok(format!(
+                "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&response_type=code&redirect_uri={}&scope=openid%20email%20profile&state={}&access_type=offline&prompt=select_account&code_challenge={}&code_challenge_method=S256",
+                pct(cid), pct(redirect_uri), pct(oauth_state), pct(challenge)
+            ))
+        }
+        "github" => {
+            let cid = state.config.github_client_id.as_deref().unwrap_or("");
+            Ok(format!(
+                "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}&scope=read%3Auser%20user%3Aemail&state={}",
+                pct(cid), pct(redirect_uri), pct(oauth_state)
+            ))
+        }
+        "microsoft" => {
+            let cid = state.config.microsoft_client_id.as_deref().unwrap_or("");
+            let tenant = &state.config.microsoft_tenant_id;
+            Ok(format!(
+                "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize?client_id={}&response_type=code&redirect_uri={}&scope=openid%20profile%20email%20User.Read&state={}&response_mode=query&code_challenge={}&code_challenge_method=S256",
+                pct(cid), pct(redirect_uri), pct(oauth_state), pct(challenge)
+            ))
+        }
+        _ => Err(ApiError::not_found(format!(
+            "OAuth provider '{prov}' not found."
+        ))),
+    }
 }
 
 async fn list_providers(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -142,35 +178,7 @@ async fn oauth_login(
         )
         .await;
 
-    let auth_url = match prov.as_str() {
-        "google" => {
-            let cid = state.config.google_client_id.as_deref().unwrap_or("");
-            format!(
-                "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&response_type=code&redirect_uri={}&scope=openid%20email%20profile&state={}&access_type=offline&prompt=select_account&code_challenge={}&code_challenge_method=S256",
-                pct(cid), pct(&redirect_uri), pct(&oauth_state), pct(&challenge)
-            )
-        }
-        "github" => {
-            let cid = state.config.github_client_id.as_deref().unwrap_or("");
-            format!(
-                "https://github.com/login/oauth/authorize?client_id={}&redirect_uri={}&scope=read%3Auser%20user%3Aemail&state={}",
-                pct(cid), pct(&redirect_uri), pct(&oauth_state)
-            )
-        }
-        "microsoft" => {
-            let cid = state.config.microsoft_client_id.as_deref().unwrap_or("");
-            let tenant = &state.config.microsoft_tenant_id;
-            format!(
-                "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize?client_id={}&response_type=code&redirect_uri={}&scope=openid%20profile%20email%20User.Read&state={}&response_mode=query&code_challenge={}&code_challenge_method=S256",
-                pct(cid), pct(&redirect_uri), pct(&oauth_state), pct(&challenge)
-            )
-        }
-        _ => {
-            return Err(ApiError::not_found(format!(
-                "OAuth provider '{prov}' not found."
-            )))
-        }
-    };
+    let auth_url = build_provider_auth_url(&state, &prov, &redirect_uri, &oauth_state, &challenge)?;
 
     Ok(Json(json!({
         "status": "SUCCESS",
@@ -180,7 +188,7 @@ async fn oauth_login(
     })))
 }
 
-async fn exchange_provider_code(
+pub(crate) async fn exchange_provider_code(
     state: &AppState,
     provider: &str,
     code: &str,
@@ -408,8 +416,39 @@ async fn provision_and_issue(
     let display_name = profile.get("name").and_then(Value::as_str);
     let avatar_url = profile.get("picture").and_then(Value::as_str);
 
-    let (user, is_new) = if let Some(existing) = state.get_user_by_identifier_cached(&email).await?
-    {
+    // 1. Resolve by normalized (provider, provider_user_id) in `user_identities` first
+    let linked_user = if !provider_uid.is_empty() {
+        if let Some(ident) = state
+            .store
+            .get_user_identity_by_provider(provider, provider_uid)
+            .await?
+        {
+            state.get_user_cached(ident.user_id).await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // 2. Fallback to email matching (respecting OAUTH_AUTO_LINK_BY_EMAIL)
+    let matched_existing = if let Some(u) = linked_user {
+        Some(u)
+    } else if let Some(by_email) = state.get_user_by_identifier_cached(&email).await? {
+        if !state.config.oauth_auto_link_by_email {
+            return Err(ApiError::custom(
+                StatusCode::CONFLICT,
+                "EMAIL_ALREADY_EXISTS",
+                "Account Already Exists",
+                "An account with this email already exists. Sign in first and link this provider under Account Identities.",
+            ));
+        }
+        Some(by_email)
+    } else {
+        None
+    };
+
+    let (user, is_new) = if let Some(existing) = matched_existing {
         let mut meta = existing.metadata.as_object().cloned().unwrap_or_default();
         let mut providers_map = meta
             .get("oauth_providers")
@@ -434,6 +473,19 @@ async fn provision_and_issue(
                 },
             )
             .await;
+        if !provider_uid.is_empty() {
+            let _ = state
+                .store
+                .upsert_user_identity(
+                    existing.id,
+                    provider,
+                    provider_uid,
+                    Some(&email),
+                    profile.clone(),
+                )
+                .await;
+        }
+        let _ = state.store.mark_user_email_verified(existing.id).await;
         state.cache.invalidate_user_cache(existing.id, true).await;
         let refreshed = state
             .get_user_cached(existing.id)
@@ -478,6 +530,7 @@ async fn provision_and_issue(
         let mut meta = json!({
             "department": "General",
             "clearance": 1,
+            "password_set": false,
             "name": display_name,
             "avatar_url": avatar_url,
             "oauth_providers": { provider: provider_uid },
@@ -513,13 +566,32 @@ async fn provision_and_issue(
             .store
             .create_user(CreateUserInput {
                 username,
-                email,
+                email: email.clone(),
                 hashed_password: hashed_pw,
                 is_active: true,
                 roles,
                 metadata: meta,
             })
             .await?;
+        if !provider_uid.is_empty() {
+            let _ = state
+                .store
+                .upsert_user_identity(
+                    created.id,
+                    provider,
+                    provider_uid,
+                    Some(&email),
+                    profile.clone(),
+                )
+                .await;
+        }
+        let _ = state.store.mark_user_email_verified(created.id).await;
+        state.cache.invalidate_user_cache(created.id, true).await;
+        let created = state
+            .store
+            .get_user_by_id(created.id)
+            .await?
+            .unwrap_or(created);
         state.cache.cache_user(&created).await;
         crate::webhooks::emit_event(
             state,
@@ -611,6 +683,33 @@ async fn oauth_callback(
 
     let profile = exchange_provider_code(&state, &prov, &q.code, redirect_uri, verifier).await?;
     let client_ip = client_ip_from_headers(&headers);
+
+    if saved.get("mode").and_then(Value::as_str) == Some("link") {
+        let link_uid = saved
+            .get("link_user_id")
+            .and_then(Value::as_str)
+            .and_then(|s| uuid::Uuid::parse_str(s).ok())
+            .ok_or_else(|| ApiError::bad_request("Invalid account-link OAuth state."))?;
+        let user = state
+            .store
+            .get_user_by_id(link_uid)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Target user for account linking not found."))?;
+        crate::routes::identities::link_provider_profile(&state, &user, profile, &client_ip)
+            .await?;
+
+        let redirect_target = format!(
+            "{}/auth/callback?provider={}&linked=true",
+            target_app.trim_end_matches('/'),
+            prov,
+        );
+        let mut resp = StatusCode::FOUND.into_response();
+        if let Ok(loc) = HeaderValue::from_str(&redirect_target) {
+            resp.headers_mut().insert(header::LOCATION, loc);
+        }
+        return Ok(resp);
+    }
+
     let (at, rt, _, is_new) = provision_and_issue(&state, profile, &client_ip).await?;
 
     let redirect_target = format!(

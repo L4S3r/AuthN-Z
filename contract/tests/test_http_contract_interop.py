@@ -290,3 +290,95 @@ async def test_admin_signing_key_endpoints_and_live_rotation(contract_client):
         algorithms=["EdDSA"],
     )
     assert decoded["sub"] == user_id
+
+
+def _latest_captured_email(outbox_path: str, recipient: str, purpose: str) -> dict:
+    with open(outbox_path, "r", encoding="utf-8") as fh:
+        entries = [json.loads(line) for line in fh if line.strip()]
+    for entry in reversed(entries):
+        if entry.get("to") == recipient and entry.get("purpose") == purpose:
+            return entry
+    raise AssertionError(f"No captured email for {recipient} ({purpose}) in {outbox_path}")
+
+
+async def test_email_verification_magic_link_otp_and_identities(contract_client):
+    access_token, _, user_id, email = await _register_and_login(contract_client)
+
+    # 1. Newly registered user starts with email_verified = False and has_password = True
+    me_before = await contract_client.get(
+        "/auth/me", headers={"Authorization": f"Bearer {access_token}"}
+    )
+    assert me_before.status_code == 200, me_before.text
+    assert me_before.json()["email_verified"] is False
+
+    ident_resp = await contract_client.get(
+        "/auth/identities", headers={"Authorization": f"Bearer {access_token}"}
+    )
+    assert ident_resp.status_code == 200, ident_resp.text
+    ident_body = ident_resp.json()
+    assert ident_body["has_password"] is True
+    assert ident_body["email_verified"] is False
+    assert ident_body["identities"] == []
+
+    # Unlinking nonexistent identity -> 404
+    missing_unlink = await contract_client.delete(
+        "/auth/identities/nonexistent",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    assert missing_unlink.status_code == 404
+
+    outbox_path = os.getenv("AUTHNZ_TEST_OUTBOX_FILE", "").strip()
+    if not outbox_path or not os.path.exists(outbox_path):
+        return
+
+    # 2. Verify email using token captured during registration
+    verify_mail = _latest_captured_email(outbox_path, email, "email_verify")
+    verify_resp = await contract_client.post(
+        "/auth/verify-email", json={"token": verify_mail["token"]}
+    )
+    assert verify_resp.status_code == 200, verify_resp.text
+    assert verify_resp.json()["email_verified"] is True
+
+    # Replay must fail with 400
+    verify_replay = await contract_client.post(
+        "/auth/verify-email", json={"token": verify_mail["token"]}
+    )
+    assert verify_replay.status_code == 400
+
+    me_after = await contract_client.get(
+        "/auth/me", headers={"Authorization": f"Bearer {access_token}"}
+    )
+    assert me_after.status_code == 200, me_after.text
+    assert me_after.json()["email_verified"] is True
+    assert me_after.json()["email_verified_at"] is not None
+
+    # 3. Magic Link + 6-Digit Email OTP flow against live store (Postgres 16 in CI)
+    ml_req = await contract_client.post(
+        "/auth/magic-link/request", json={"email": email, "mode": "both"}
+    )
+    assert ml_req.status_code == 200, ml_req.text
+    ml_mail = _latest_captured_email(outbox_path, email, "magic_link_and_otp")
+
+    ml_ver = await contract_client.post(
+        "/auth/magic-link/verify", json={"token": ml_mail["token"]}
+    )
+    assert ml_ver.status_code == 200, ml_ver.text
+    assert ml_ver.json()["user_id"] == user_id
+    assert ml_ver.json()["access_token"]
+
+    ml_replay = await contract_client.post(
+        "/auth/magic-link/verify", json={"token": ml_mail["token"]}
+    )
+    assert ml_replay.status_code == 400
+
+    otp_ver = await contract_client.post(
+        "/auth/email-otp/verify", json={"email": email, "code": ml_mail["otp"]}
+    )
+    assert otp_ver.status_code == 200, otp_ver.text
+    assert otp_ver.json()["user_id"] == user_id
+    assert otp_ver.json()["access_token"]
+
+    otp_replay = await contract_client.post(
+        "/auth/email-otp/verify", json={"email": email, "code": ml_mail["otp"]}
+    )
+    assert otp_replay.status_code == 400

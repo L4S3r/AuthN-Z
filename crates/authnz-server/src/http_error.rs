@@ -140,6 +140,19 @@ impl ApiError {
             Vec::new(),
         )
     }
+
+    pub fn custom(
+        status: StatusCode,
+        code: impl Into<String>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            status,
+            ProblemDetails::new(status.as_u16(), code, title, detail),
+            Vec::new(),
+        )
+    }
 }
 
 impl From<AuthNZError> for ApiError {

@@ -464,6 +464,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .merge(routes::health::router())
         .merge(routes::auth::router())
+        .merge(routes::passwordless::router())
+        .merge(routes::identities::router())
         .merge(routes::mfa::router())
         .merge(routes::device_trust::router())
         .merge(routes::webauthn::router())
@@ -626,5 +628,454 @@ mod tests {
             .collect();
         assert!(!kids.contains(&"ed25519-expired".to_string()));
         assert_eq!(kids.len(), 1);
+    }
+
+    async fn spawn_test_server(cfg: AppConfig) -> (Arc<AppState>, String) {
+        let state = AppState::from_config(cfg).await.expect("state init");
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        (state, format!("http://{addr}"))
+    }
+
+    #[tokio::test]
+    async fn email_verification_enforcement_and_anti_enumeration() {
+        let mut cfg = test_ed25519_config(3600);
+        cfg.require_email_verification = true;
+        cfg.email_verification_send_on_register = true;
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        // 1. Register user (auto-dispatches verification email)
+        let reg = client
+            .post(format!("{base}/auth/register"))
+            .json(&json!({
+                "username": "verify_alice",
+                "email": "verify_alice@example.com",
+                "password": "StrongPassword!2026"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), 201);
+        let reg_body: Value = reg.json().await.unwrap();
+        assert_eq!(reg_body["user"]["email_verified"], json!(false));
+
+        // 2. Wrong password returns 401 (never leaks unverified status before password check)
+        let bad_pw = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({
+                "identifier": "verify_alice@example.com",
+                "password": "WrongPassword!2026"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_pw.status(), 401);
+
+        // 3. Correct password while unverified returns 403 EMAIL_NOT_VERIFIED
+        let unverified = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({
+                "identifier": "verify_alice@example.com",
+                "password": "StrongPassword!2026"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unverified.status(), 403);
+        let err_body: Value = unverified.json().await.unwrap();
+        assert_eq!(err_body["code"], json!("EMAIL_NOT_VERIFIED"));
+
+        // 4. Consume verification token from testing capture sink
+        let captured = state.email.captured_emails();
+        let verify_token = captured
+            .iter()
+            .rev()
+            .find(|e| e.purpose == "email_verify" && e.to == "verify_alice@example.com")
+            .and_then(|e| e.token.clone())
+            .expect("captured verification token");
+
+        let v_ok = client
+            .post(format!("{base}/auth/verify-email"))
+            .json(&json!({ "token": verify_token }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v_ok.status(), 200);
+        assert_eq!(
+            v_ok.json::<Value>().await.unwrap()["email_verified"],
+            json!(true)
+        );
+
+        // 5. Replaying verification token fails with 400
+        let v_replay = client
+            .post(format!("{base}/auth/verify-email"))
+            .json(&json!({ "token": verify_token }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v_replay.status(), 400);
+
+        // 6. Login now succeeds with email_verified = true
+        let login_ok = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({
+                "identifier": "verify_alice@example.com",
+                "password": "StrongPassword!2026"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_ok.status(), 200);
+        assert_eq!(
+            login_ok.json::<Value>().await.unwrap()["email_verified"],
+            json!(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn magic_link_and_email_otp_enforce_brute_force_and_mfa() {
+        let cfg = test_ed25519_config(3600);
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        let reg = client
+            .post(format!("{base}/auth/register"))
+            .json(&json!({
+                "username": "magic_bob",
+                "email": "magic_bob@example.com",
+                "password": "StrongPassword!2026"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), 201);
+        let user_id = Uuid::parse_str(
+            reg.json::<Value>().await.unwrap()["user"]["id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+
+        // Request both magic link and 6-digit OTP
+        let req_resp = client
+            .post(format!("{base}/auth/magic-link/request"))
+            .json(&json!({ "email": "magic_bob@example.com", "mode": "both" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(req_resp.status(), 200);
+
+        let captured = state.email.captured_emails();
+        let email_entry = captured
+            .iter()
+            .rev()
+            .find(|e| e.purpose == "magic_link_and_otp" && e.to == "magic_bob@example.com")
+            .expect("captured magic link & otp email");
+        let raw_link = email_entry.token.clone().expect("magic link token");
+        let raw_otp = email_entry.otp.clone().expect("6-digit otp");
+        assert_eq!(raw_otp.len(), 6);
+        let wrong_otp = if raw_otp == "000000" {
+            "111111"
+        } else {
+            "000000"
+        };
+
+        // 4 wrong OTP attempts -> 401; 5th wrong attempt -> 400 and burns OTP
+        for attempt in 1..=5 {
+            let r = client
+                .post(format!("{base}/auth/email-otp/verify"))
+                .json(&json!({ "email": "magic_bob@example.com", "code": wrong_otp }))
+                .send()
+                .await
+                .unwrap();
+            if attempt < 5 {
+                assert_eq!(r.status(), 401);
+            } else {
+                assert_eq!(r.status(), 400);
+            }
+        }
+        // Even the real OTP is now rejected because 5 attempts exhausted it
+        let burned = client
+            .post(format!("{base}/auth/email-otp/verify"))
+            .json(&json!({ "email": "magic_bob@example.com", "code": raw_otp }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(burned.status(), 400);
+
+        // Verify magic link succeeds, marks email verified, and rejects replay
+        let ml_ok = client
+            .post(format!("{base}/auth/magic-link/verify"))
+            .json(&json!({ "token": raw_link }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ml_ok.status(), 200);
+        let ml_body: Value = ml_ok.json().await.unwrap();
+        assert!(ml_body["access_token"].as_str().is_some());
+        assert_eq!(ml_body["email_verified"], json!(true));
+
+        let ml_replay = client
+            .post(format!("{base}/auth/magic-link/verify"))
+            .json(&json!({ "token": raw_link }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ml_replay.status(), 400);
+
+        // Enable MFA on Bob -> passwordless Email OTP MUST return MFA_REQUIRED (never bypass 2FA)
+        let mut user = state.store.get_user_by_id(user_id).await.unwrap().unwrap();
+        let mut meta = user.metadata.as_object().cloned().unwrap_or_default();
+        meta.insert("mfa_enabled".into(), json!(true));
+        meta.insert("mfa_secret".into(), json!("JBSWY3DPEHPK3PXP"));
+        user.metadata = Value::Object(meta.clone());
+        state
+            .store
+            .update_user(
+                user_id,
+                authnz_store::UpdateUserInput {
+                    metadata: Some(Value::Object(meta)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state.cache.invalidate_user_cache(user_id, false).await;
+
+        let otp_req = client
+            .post(format!("{base}/auth/magic-link/request"))
+            .json(&json!({ "email": "magic_bob@example.com", "mode": "otp" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(otp_req.status(), 200);
+        let fresh_otp = state
+            .email
+            .captured_emails()
+            .iter()
+            .rev()
+            .find(|e| e.purpose == "email_otp" && e.to == "magic_bob@example.com")
+            .and_then(|e| e.otp.clone())
+            .expect("fresh otp");
+
+        let mfa_chal = client
+            .post(format!("{base}/auth/email-otp/verify"))
+            .json(&json!({ "email": "magic_bob@example.com", "code": fresh_otp }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mfa_chal.status(), 200);
+        let mfa_body: Value = mfa_chal.json().await.unwrap();
+        assert_eq!(mfa_body["status"], json!("MFA_REQUIRED"));
+        assert!(mfa_body["challenge_id"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn magic_link_auto_signup_when_enabled() {
+        let mut cfg = test_ed25519_config(3600);
+        cfg.magic_link_allow_signup = true;
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        let r = client
+            .post(format!("{base}/auth/magic-link/request"))
+            .json(&json!({ "email": "brand_new@example.com", "mode": "link" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+
+        let tok = state
+            .email
+            .captured_emails()
+            .iter()
+            .rev()
+            .find(|e| e.purpose == "magic_link" && e.to == "brand_new@example.com")
+            .and_then(|e| e.token.clone())
+            .expect("captured auto-signup link token");
+
+        let verified = client
+            .post(format!("{base}/auth/magic-link/verify"))
+            .json(&json!({ "token": tok }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(verified.status(), 200);
+        let body: Value = verified.json().await.unwrap();
+        assert_eq!(body["email"], json!("brand_new@example.com"));
+        assert_eq!(body["email_verified"], json!(true));
+        let uid = Uuid::parse_str(body["user_id"].as_str().unwrap()).unwrap();
+        let created = state.store.get_user_by_id(uid).await.unwrap().unwrap();
+        assert!(!created.has_password());
+    }
+
+    #[tokio::test]
+    async fn account_linking_conflict_and_last_identity_lockout_guard() {
+        let cfg = test_ed25519_config(3600);
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        // User A: standard password user
+        let reg_a = client
+            .post(format!("{base}/auth/register"))
+            .json(&json!({
+                "username": "link_alice",
+                "email": "link_alice@example.com",
+                "password": "StrongPassword!2026"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg_a.status(), 201);
+        let login_a: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({
+                "identifier": "link_alice@example.com",
+                "password": "StrongPassword!2026"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let token_a = login_a["access_token"].as_str().unwrap().to_string();
+        let uid_a = Uuid::parse_str(login_a["user_id"].as_str().unwrap()).unwrap();
+        let user_a = state.store.get_user_by_id(uid_a).await.unwrap().unwrap();
+
+        // User B: passwordless OAuth-only user (`password_set: false`)
+        let user_b = state
+            .store
+            .create_user(authnz_store::CreateUserInput {
+                username: "link_bob".into(),
+                email: "link_bob@example.com".into(),
+                hashed_password: "unusable_random_hash".into(),
+                is_active: true,
+                roles: vec!["viewer".into()],
+                metadata: json!({"password_set": false}),
+            })
+            .await
+            .unwrap();
+        let token_b = state
+            .jwt
+            .read()
+            .await
+            .create_access_token(&user_b.id.to_string(), None, 900)
+            .unwrap();
+
+        // Link google:g-123 to User A
+        let linked_a = routes::identities::link_provider_profile(
+            &state,
+            &user_a,
+            json!({
+                "provider": "google",
+                "provider_user_id": "g-123",
+                "email": "link_alice@example.com"
+            }),
+            "127.0.0.1",
+        )
+        .await
+        .expect("link google to Alice");
+        assert_eq!(linked_a.provider, "google");
+
+        // Attempting to link google:g-123 to User B must fail with 409 IDENTITY_ALREADY_LINKED
+        let conflict = routes::identities::link_provider_profile(
+            &state,
+            &user_b,
+            json!({
+                "provider": "google",
+                "provider_user_id": "g-123",
+                "email": "link_bob@example.com"
+            }),
+            "127.0.0.1",
+        )
+        .await;
+        assert!(conflict.is_err());
+
+        // Link github:gh-999 to passwordless User B -> unlinking sole identity must fail 400 CANNOT_UNLINK_LAST_IDENTITY
+        routes::identities::link_provider_profile(
+            &state,
+            &user_b,
+            json!({
+                "provider": "github",
+                "provider_user_id": "gh-999",
+                "email": "link_bob@example.com"
+            }),
+            "127.0.0.1",
+        )
+        .await
+        .expect("link github to Bob");
+
+        let bob_list: Value = client
+            .get(format!("{base}/auth/identities"))
+            .bearer_auth(&token_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(bob_list["has_password"], json!(false));
+        assert_eq!(bob_list["identities"].as_array().unwrap().len(), 1);
+
+        let lockout = client
+            .delete(format!("{base}/auth/identities/github"))
+            .bearer_auth(&token_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lockout.status(), 400);
+        assert_eq!(
+            lockout.json::<Value>().await.unwrap()["code"],
+            json!("CANNOT_UNLINK_LAST_IDENTITY")
+        );
+
+        // Link a second provider (microsoft) to Bob -> now unlinking github succeeds (200)
+        let user_b_fresh = state
+            .store
+            .get_user_by_id(user_b.id)
+            .await
+            .unwrap()
+            .unwrap();
+        routes::identities::link_provider_profile(
+            &state,
+            &user_b_fresh,
+            json!({
+                "provider": "microsoft",
+                "provider_user_id": "ms-888",
+                "email": "link_bob@example.com"
+            }),
+            "127.0.0.1",
+        )
+        .await
+        .expect("link microsoft to Bob");
+
+        let unlink_gh = client
+            .delete(format!("{base}/auth/identities/github"))
+            .bearer_auth(&token_b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unlink_gh.status(), 200);
+
+        // Alice (who has a password) CAN unlink her only OAuth provider
+        let unlink_alice = client
+            .delete(format!("{base}/auth/identities/google"))
+            .bearer_auth(&token_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unlink_alice.status(), 200);
     }
 }

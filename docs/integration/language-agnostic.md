@@ -50,9 +50,17 @@ For existing HS256 deployments migrating to EdDSA, set `JWT_LEGACY_HS256_ACCEPT_
 
 ---
 
-## 4. Standard Webhooks & Synchronous OAuth Provisioning
+## 4. Email Verification, Passwordless (Magic Link / OTP) & Account Linking
 
-Auth N&Z delivers lifecycle events (`user.created`, `user.login`, `mfa.enabled`, `workspace.member.added`, `security.token_theft`) via a transactional `webhook_outbox` with exponential backoff and **Standard Webhooks** headers:
+- **Email Verification:** `POST /auth/register` dispatches a single-use SHA-256 verification link when `EMAIL_VERIFICATION_SEND_ON_REGISTER=true`; resend via `POST /auth/verify-email/request` and confirm via `POST /auth/verify-email` (or `GET /auth/verify-email?token=...`). Enforce verified logins with `REQUIRE_EMAIL_VERIFICATION=true` (returns `403 EMAIL_NOT_VERIFIED` only after password verification to prevent enumeration).
+- **Passwordless Magic Link & 6-Digit Email OTP:** `POST /auth/magic-link/request` (`{"email": "...", "mode": "both" | "link" | "otp"}`), verified via `POST /auth/magic-link/verify` (or `GET /auth/magic-link/verify?token=...`) and `POST /auth/email-otp/verify` (`{"email": "...", "code": "123456"}`, auto-invalidated after 5 failed guesses). Automatically respects TOTP MFA if enabled and supports opt-in auto-signup via `MAGIC_LINK_ALLOW_SIGNUP=true`.
+- **Account Linking (`user_identities`):** Inspect connected providers and local sign-in capabilities via `GET /auth/identities`, link new OAuth providers via `POST /auth/identities/link/{provider}` (or `/exchange`), and safely unlink via `DELETE /auth/identities/{id_or_provider}` (guarded against cross-account takeover with `409 IDENTITY_ALREADY_LINKED` and last-method lockout with `400 CANNOT_UNLINK_LAST_IDENTITY`).
+
+---
+
+## 5. Standard Webhooks & Synchronous OAuth Provisioning
+
+Auth N&Z delivers lifecycle events (`user.created`, `user.login`, `user.email_verified`, `user.identity_linked`, `user.identity_unlinked`, `mfa.enabled`, `workspace.member.added`, `signing_key.rotated`, `security.token_theft`) via a transactional `webhook_outbox` with exponential backoff and **Standard Webhooks** headers:
 
 - `webhook-id`: `msg_<id>`
 - `webhook-timestamp`: Unix seconds
@@ -69,7 +77,7 @@ A synchronous `oauth.provision` hook can return `{"allow": false, "reason": "Dom
 
 ---
 
-## 5. First-Party SDKs & Native Bindings
+## 6. First-Party SDKs & Native Bindings
 
 ### TypeScript / Node.js ([`sdks/typescript`](../../sdks/typescript))
 

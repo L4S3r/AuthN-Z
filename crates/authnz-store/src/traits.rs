@@ -4,8 +4,9 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::models::{
-    AuditLogRecord, AuditQuery, CreateUserInput, DbStats, NewAuditEvent, PasswordResetRecord,
-    ServiceClientRecord, SigningKeyRecord, TrustedDeviceRecord, UpdateUserInput, UserRecord,
+    AuditLogRecord, AuditQuery, CreateUserInput, DbStats, NewAuditEvent, OtpVerifyOutcome,
+    PasswordResetRecord, ServiceClientRecord, SigningKeyRecord, TrustedDeviceRecord,
+    UpdateUserInput, UserIdentityRecord, UserRecord, VerificationTokenRecord,
     WebhookEndpointRecord, WebhookOutboxRecord, WorkspaceMemberRecord, WorkspaceRecord,
 };
 
@@ -25,6 +26,50 @@ pub trait IdentityStore: Send + Sync {
         is_active: Option<bool>,
         role: Option<&str>,
     ) -> Result<Vec<UserRecord>>;
+    async fn mark_user_email_verified(&self, user_id: Uuid) -> Result<bool>;
+
+    // --- Email Verification, Magic Link & Email OTP Tokens ---
+    async fn create_verification_token(
+        &self,
+        user_id: Option<Uuid>,
+        email: &str,
+        purpose: &str,
+        token_hash: &str,
+        ip_address: Option<&str>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<VerificationTokenRecord>;
+    async fn consume_verification_token(
+        &self,
+        purpose: &str,
+        token_hash: &str,
+    ) -> Result<Option<VerificationTokenRecord>>;
+    async fn verify_and_consume_email_otp(
+        &self,
+        email: &str,
+        token_hash: &str,
+        max_attempts: i32,
+    ) -> Result<OtpVerifyOutcome>;
+
+    // --- External Linked Identities (Account Linking) ---
+    async fn upsert_user_identity(
+        &self,
+        user_id: Uuid,
+        provider: &str,
+        provider_user_id: &str,
+        email: Option<&str>,
+        profile: serde_json::Value,
+    ) -> Result<UserIdentityRecord>;
+    async fn get_user_identity_by_provider(
+        &self,
+        provider: &str,
+        provider_user_id: &str,
+    ) -> Result<Option<UserIdentityRecord>>;
+    async fn list_user_identities(&self, user_id: Uuid) -> Result<Vec<UserIdentityRecord>>;
+    async fn delete_user_identity(
+        &self,
+        user_id: Uuid,
+        id_or_provider: &str,
+    ) -> Result<Option<UserIdentityRecord>>;
 
     // --- Password Resets ---
     async fn create_password_reset_token(

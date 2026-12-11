@@ -10,6 +10,7 @@ import os
 import pathlib
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.request
 
@@ -48,6 +49,9 @@ def live_base_url() -> str:
     binary = _find_authnz_binary()
     port = _find_free_port()
     base_url = f"http://127.0.0.1:{port}"
+    outbox_fd, outbox_path = tempfile.mkstemp(prefix="authnz_test_outbox_", suffix=".jsonl")
+    os.close(outbox_fd)
+    os.environ["AUTHNZ_TEST_OUTBOX_FILE"] = outbox_path
     env = os.environ.copy()
     env.update(
         {
@@ -57,6 +61,7 @@ def live_base_url() -> str:
             "FRONTEND_URL": "http://localhost:3000",
             "AUTHNZ_ISSUER_URL": base_url,
             "JWT_USE_ED25519": "true",
+            "AUTHNZ_TEST_OUTBOX_FILE": outbox_path,
         }
     )
 
@@ -87,6 +92,10 @@ def live_base_url() -> str:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+        try:
+            os.remove(outbox_path)
+        except OSError:
+            pass
 
 
 @pytest_asyncio.fixture

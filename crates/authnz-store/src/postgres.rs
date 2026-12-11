@@ -3,11 +3,13 @@ use authnz_core::{device::verify_user_agent_binding, AuthNZError, Result};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::models::{
-    AuditLogRecord, AuditQuery, CreateUserInput, DbStats, NewAuditEvent, PasswordResetRecord,
-    ServiceClientRecord, SigningKeyRecord, TrustedDeviceRecord, UpdateUserInput, UserRecord,
+    AuditLogRecord, AuditQuery, CreateUserInput, DbStats, NewAuditEvent, OtpVerifyOutcome,
+    PasswordResetRecord, ServiceClientRecord, SigningKeyRecord, TrustedDeviceRecord,
+    UpdateUserInput, UserIdentityRecord, UserRecord, VerificationTokenRecord,
     WebhookEndpointRecord, WebhookOutboxRecord, WorkspaceMemberRecord, WorkspaceRecord,
 };
 use crate::traits::IdentityStore;
@@ -83,9 +85,38 @@ fn row_to_user(row: &sqlx::postgres::PgRow) -> UserRecord {
         email: row.get("email"),
         hashed_password: row.get("hashed_password"),
         is_active: row.get("is_active"),
+        email_verified_at: row.get("email_verified_at"),
         created_at: row.get("created_at"),
         roles,
         metadata: row.get("metadata"),
+    }
+}
+
+fn row_to_verification_token(row: &sqlx::postgres::PgRow) -> VerificationTokenRecord {
+    VerificationTokenRecord {
+        id: row.get("id"),
+        user_id: row.get("user_id"),
+        email: row.get("email"),
+        purpose: row.get("purpose"),
+        token_hash: row.get("token_hash"),
+        attempts: row.get("attempts"),
+        expires_at: row.get("expires_at"),
+        used_at: row.get("used_at"),
+        ip_address: row.get("ip_address"),
+        created_at: row.get("created_at"),
+    }
+}
+
+fn row_to_user_identity(row: &sqlx::postgres::PgRow) -> UserIdentityRecord {
+    UserIdentityRecord {
+        id: row.get("id"),
+        user_id: row.get("user_id"),
+        provider: row.get("provider"),
+        provider_user_id: row.get("provider_user_id"),
+        email: row.get("email"),
+        profile: row.get("profile"),
+        created_at: row.get("created_at"),
+        last_used_at: row.get("last_used_at"),
     }
 }
 
@@ -188,7 +219,7 @@ impl IdentityStore for PostgresStore {
         let row = sqlx::query(
             "INSERT INTO users (id, username, email, hashed_password, is_active, roles, metadata) \
              VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             RETURNING id, username, email, hashed_password, is_active, created_at, roles, metadata",
+             RETURNING id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata",
         )
         .bind(id)
         .bind(&clean_username)
@@ -206,7 +237,7 @@ impl IdentityStore for PostgresStore {
 
     async fn get_user_by_id(&self, id: Uuid) -> Result<Option<UserRecord>> {
         let row = sqlx::query(
-            "SELECT id, username, email, hashed_password, is_active, created_at, roles, metadata \
+            "SELECT id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata \
              FROM users WHERE id = $1",
         )
         .bind(id)
@@ -222,7 +253,7 @@ impl IdentityStore for PostgresStore {
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT id, username, email, hashed_password, is_active, created_at, roles, metadata \
+            "SELECT id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata \
              FROM users WHERE LOWER(username) = $1 OR LOWER(email) = $1 LIMIT 1",
         )
         .bind(&clean)
@@ -280,7 +311,7 @@ impl IdentityStore for PostgresStore {
     ) -> Result<Vec<UserRecord>> {
         let rows = if let Some(active) = is_active {
             sqlx::query(
-                "SELECT id, username, email, hashed_password, is_active, created_at, roles, metadata \
+                "SELECT id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata \
                  FROM users WHERE is_active = $1 ORDER BY created_at ASC",
             )
             .bind(active)
@@ -289,7 +320,7 @@ impl IdentityStore for PostgresStore {
             .map_err(map_sqlx_err)?
         } else {
             sqlx::query(
-                "SELECT id, username, email, hashed_password, is_active, created_at, roles, metadata \
+                "SELECT id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata \
                  FROM users ORDER BY created_at ASC",
             )
             .fetch_all(&self.pool)
@@ -303,6 +334,259 @@ impl IdentityStore for PostgresStore {
             users.retain(|u| u.roles.iter().any(|r| r.to_lowercase() == lower));
         }
         Ok(users)
+    }
+
+    async fn mark_user_email_verified(&self, user_id: Uuid) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE users SET email_verified_at = COALESCE(email_verified_at, NOW()) WHERE id = $1",
+        )
+        .bind(user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn create_verification_token(
+        &self,
+        user_id: Option<Uuid>,
+        email: &str,
+        purpose: &str,
+        token_hash: &str,
+        ip_address: Option<&str>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<VerificationTokenRecord> {
+        let clean_email = email.trim().to_lowercase();
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+
+        sqlx::query(
+            "UPDATE auth_verification_tokens SET used_at = NOW() \
+             WHERE LOWER(email) = $1 AND purpose = $2 AND used_at IS NULL",
+        )
+        .bind(&clean_email)
+        .bind(purpose)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let id = Uuid::new_v4();
+        let row = sqlx::query(
+            "INSERT INTO auth_verification_tokens \
+               (id, user_id, email, purpose, token_hash, attempts, expires_at, used_at, ip_address, created_at) \
+             VALUES ($1, $2, $3, $4, $5, 0, $6, NULL, $7, NOW()) \
+             RETURNING id, user_id, email, purpose, token_hash, attempts, expires_at, used_at, ip_address, created_at",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(&clean_email)
+        .bind(purpose)
+        .bind(token_hash)
+        .bind(expires_at)
+        .bind(ip_address)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(row_to_verification_token(&row))
+    }
+
+    async fn consume_verification_token(
+        &self,
+        purpose: &str,
+        token_hash: &str,
+    ) -> Result<Option<VerificationTokenRecord>> {
+        let row = sqlx::query(
+            "UPDATE auth_verification_tokens SET used_at = NOW() \
+             WHERE purpose = $1 AND token_hash = $2 AND used_at IS NULL AND expires_at > NOW() \
+             RETURNING id, user_id, email, purpose, token_hash, attempts, expires_at, used_at, ip_address, created_at",
+        )
+        .bind(purpose)
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(row.as_ref().map(row_to_verification_token))
+    }
+
+    async fn verify_and_consume_email_otp(
+        &self,
+        email: &str,
+        token_hash: &str,
+        max_attempts: i32,
+    ) -> Result<OtpVerifyOutcome> {
+        let clean_email = email.trim().to_lowercase();
+        let row = sqlx::query(
+            "SELECT id, user_id, email, purpose, token_hash, attempts, expires_at, used_at, ip_address, created_at \
+             FROM auth_verification_tokens \
+             WHERE LOWER(email) = $1 AND purpose = 'email_otp' AND used_at IS NULL AND expires_at > NOW() AND attempts < $2 \
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(&clean_email)
+        .bind(max_attempts)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let Some(r) = row else {
+            return Ok(OtpVerifyOutcome::ExhaustedOrExpired);
+        };
+        let rec = row_to_verification_token(&r);
+        let matched = bool::from(rec.token_hash.as_bytes().ct_eq(token_hash.as_bytes()));
+
+        if matched {
+            let consumed = sqlx::query(
+                "UPDATE auth_verification_tokens SET used_at = NOW() \
+                 WHERE id = $1 AND used_at IS NULL AND expires_at > NOW() \
+                 RETURNING id, user_id, email, purpose, token_hash, attempts, expires_at, used_at, ip_address, created_at",
+            )
+            .bind(rec.id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+            return Ok(match consumed {
+                Some(c) => OtpVerifyOutcome::Verified(row_to_verification_token(&c)),
+                None => OtpVerifyOutcome::ExhaustedOrExpired,
+            });
+        }
+
+        let updated: Option<i32> = sqlx::query_scalar(
+            "UPDATE auth_verification_tokens \
+             SET attempts = attempts + 1, \
+                 used_at = CASE WHEN attempts + 1 >= $2 THEN NOW() ELSE used_at END \
+             WHERE id = $1 AND used_at IS NULL \
+             RETURNING attempts",
+        )
+        .bind(rec.id)
+        .bind(max_attempts)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+
+        let new_attempts = updated.unwrap_or(max_attempts);
+        let remaining = (max_attempts - new_attempts).max(0);
+        if remaining == 0 {
+            Ok(OtpVerifyOutcome::ExhaustedOrExpired)
+        } else {
+            Ok(OtpVerifyOutcome::Invalid {
+                remaining_attempts: remaining,
+            })
+        }
+    }
+
+    async fn upsert_user_identity(
+        &self,
+        user_id: Uuid,
+        provider: &str,
+        provider_user_id: &str,
+        email: Option<&str>,
+        profile: Value,
+    ) -> Result<UserIdentityRecord> {
+        let clean_provider = provider.trim().to_lowercase();
+        let clean_email = email.map(|e| e.trim().to_lowercase());
+
+        if let Some(existing) = self
+            .get_user_identity_by_provider(&clean_provider, provider_user_id)
+            .await?
+        {
+            if existing.user_id != user_id {
+                return Err(AuthNZError::Conflict(
+                    "This external identity is already linked to another account.".into(),
+                ));
+            }
+            let row = sqlx::query(
+                "UPDATE user_identities \
+                 SET email = COALESCE($2, email), profile = $3, last_used_at = NOW() \
+                 WHERE id = $1 \
+                 RETURNING id, user_id, provider, provider_user_id, email, profile, created_at, last_used_at",
+            )
+            .bind(existing.id)
+            .bind(clean_email.as_deref())
+            .bind(&profile)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+            return Ok(row_to_user_identity(&row));
+        }
+
+        let id = Uuid::new_v4();
+        let row = sqlx::query(
+            "INSERT INTO user_identities \
+               (id, user_id, provider, provider_user_id, email, profile, created_at, last_used_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW()) \
+             RETURNING id, user_id, provider, provider_user_id, email, profile, created_at, last_used_at",
+        )
+        .bind(id)
+        .bind(user_id)
+        .bind(&clean_provider)
+        .bind(provider_user_id)
+        .bind(clean_email.as_deref())
+        .bind(&profile)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(row_to_user_identity(&row))
+    }
+
+    async fn get_user_identity_by_provider(
+        &self,
+        provider: &str,
+        provider_user_id: &str,
+    ) -> Result<Option<UserIdentityRecord>> {
+        let clean_provider = provider.trim().to_lowercase();
+        let row = sqlx::query(
+            "SELECT id, user_id, provider, provider_user_id, email, profile, created_at, last_used_at \
+             FROM user_identities WHERE provider = $1 AND provider_user_id = $2",
+        )
+        .bind(&clean_provider)
+        .bind(provider_user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(row.as_ref().map(row_to_user_identity))
+    }
+
+    async fn list_user_identities(&self, user_id: Uuid) -> Result<Vec<UserIdentityRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, user_id, provider, provider_user_id, email, profile, created_at, last_used_at \
+             FROM user_identities WHERE user_id = $1 ORDER BY created_at ASC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(rows.iter().map(row_to_user_identity).collect())
+    }
+
+    async fn delete_user_identity(
+        &self,
+        user_id: Uuid,
+        id_or_provider: &str,
+    ) -> Result<Option<UserIdentityRecord>> {
+        let trimmed = id_or_provider.trim();
+        let row = if let Ok(target_id) = Uuid::parse_str(trimmed) {
+            sqlx::query(
+                "DELETE FROM user_identities WHERE user_id = $1 AND id = $2 \
+                 RETURNING id, user_id, provider, provider_user_id, email, profile, created_at, last_used_at",
+            )
+            .bind(user_id)
+            .bind(target_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+        } else {
+            let clean_provider = trimmed.to_lowercase();
+            sqlx::query(
+                "DELETE FROM user_identities WHERE user_id = $1 AND LOWER(provider) = $2 \
+                 RETURNING id, user_id, provider, provider_user_id, email, profile, created_at, last_used_at",
+            )
+            .bind(user_id)
+            .bind(&clean_provider)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?
+        };
+        Ok(row.as_ref().map(row_to_user_identity))
     }
 
     async fn create_password_reset_token(

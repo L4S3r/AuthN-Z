@@ -73,6 +73,7 @@ jobs:
       AUTHNZ_ISSUER_URL: http://127.0.0.1:8099
       WEBAUTHN_RP_ID: localhost
       FRONTEND_URL: http://localhost:3000
+      AUTHNZ_TEST_OUTBOX_FILE: /tmp/authnz-ci-outbox.jsonl
 
     steps:
       - name: Check out repository code

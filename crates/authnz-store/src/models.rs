@@ -10,6 +10,8 @@ pub struct UserRecord {
     pub email: String,
     pub hashed_password: String,
     pub is_active: bool,
+    #[serde(default)]
+    pub email_verified_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub roles: Vec<String>,
     pub metadata: Value,
@@ -42,6 +44,25 @@ impl UserRecord {
             .map(String::from)
     }
 
+    pub fn is_email_verified(&self) -> bool {
+        self.email_verified_at.is_some()
+    }
+
+    /// True if the user has a real password (false only when explicitly marked passwordless on OAuth/magic-link auto-signup).
+    pub fn has_password(&self) -> bool {
+        self.metadata
+            .get("password_set")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    pub fn passkey_count(&self) -> usize {
+        self.metadata
+            .get("webauthn_credentials")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    }
+
     pub fn to_public_json(&self) -> Value {
         let safe_meta = self.safe_metadata();
         serde_json::json!({
@@ -49,6 +70,8 @@ impl UserRecord {
             "name": self.display_name(),
             "username": self.username,
             "email": self.email,
+            "email_verified": self.email_verified_at.is_some(),
+            "email_verified_at": self.email_verified_at.map(|d| d.to_rfc3339()),
             "avatar_url": self.avatar_url(),
             "is_active": if self.is_active { 1 } else { 0 },
             "roles": self.roles,
@@ -273,4 +296,54 @@ pub struct WebhookOutboxRecord {
     pub delivered_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Single-use SHA-256 hashed verification token or email-salted 6-digit OTP (`email_verify`, `magic_link`, `email_otp`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationTokenRecord {
+    pub id: Uuid,
+    pub user_id: Option<Uuid>,
+    pub email: String,
+    pub purpose: String,
+    pub token_hash: String,
+    pub attempts: i32,
+    pub expires_at: DateTime<Utc>,
+    pub used_at: Option<DateTime<Utc>>,
+    pub ip_address: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub enum OtpVerifyOutcome {
+    Verified(VerificationTokenRecord),
+    Invalid { remaining_attempts: i32 },
+    ExhaustedOrExpired,
+}
+
+/// First-class external OAuth/OIDC/SAML identity linked to a local Auth N&Z user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserIdentityRecord {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub provider: String,
+    pub provider_user_id: String,
+    pub email: Option<String>,
+    pub profile: Value,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: DateTime<Utc>,
+}
+
+impl UserIdentityRecord {
+    pub fn to_public_json(&self) -> Value {
+        serde_json::json!({
+            "id": self.id.to_string(),
+            "user_id": self.user_id.to_string(),
+            "provider": self.provider,
+            "provider_user_id": self.provider_user_id,
+            "email": self.email,
+            "profile": self.profile,
+            "created_at": self.created_at.to_rfc3339(),
+            "last_used_at": self.last_used_at.to_rfc3339(),
+        })
+    }
 }

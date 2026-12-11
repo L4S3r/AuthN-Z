@@ -1,13 +1,16 @@
 use async_trait::async_trait;
 use authnz_core::{device::verify_user_agent_binding, AuthNZError, Result};
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use std::collections::HashMap;
+use subtle::ConstantTimeEq;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::models::{
-    AuditLogRecord, AuditQuery, CreateUserInput, DbStats, NewAuditEvent, PasswordResetRecord,
-    ServiceClientRecord, SigningKeyRecord, TrustedDeviceRecord, UpdateUserInput, UserRecord,
+    AuditLogRecord, AuditQuery, CreateUserInput, DbStats, NewAuditEvent, OtpVerifyOutcome,
+    PasswordResetRecord, ServiceClientRecord, SigningKeyRecord, TrustedDeviceRecord,
+    UpdateUserInput, UserIdentityRecord, UserRecord, VerificationTokenRecord,
     WebhookEndpointRecord, WebhookOutboxRecord, WorkspaceMemberRecord, WorkspaceRecord,
 };
 use crate::traits::IdentityStore;
@@ -24,6 +27,8 @@ struct MemoryData {
     service_clients: HashMap<String, ServiceClientRecord>,
     webhook_endpoints: Vec<WebhookEndpointRecord>,
     webhook_outbox: Vec<WebhookOutboxRecord>,
+    verification_tokens: Vec<VerificationTokenRecord>,
+    user_identities: Vec<UserIdentityRecord>,
 }
 
 /// Thread-safe in-memory `IdentityStore` for fast tests and zero-DB local contract runs.
@@ -76,6 +81,7 @@ impl IdentityStore for MemoryStore {
             email: clean_email,
             hashed_password: input.hashed_password,
             is_active: input.is_active,
+            email_verified_at: None,
             created_at: Utc::now(),
             roles: input.roles,
             metadata: input.metadata,
@@ -126,7 +132,12 @@ impl IdentityStore for MemoryStore {
 
     async fn delete_user(&self, id: Uuid) -> Result<bool> {
         let mut g = self.inner.write().await;
-        Ok(g.users.remove(&id).is_some())
+        let removed = g.users.remove(&id).is_some();
+        if removed {
+            g.verification_tokens.retain(|t| t.user_id != Some(id));
+            g.user_identities.retain(|i| i.user_id != id);
+        }
+        Ok(removed)
     }
 
     async fn list_users(
@@ -149,6 +160,199 @@ impl IdentityStore for MemoryStore {
             .collect();
         out.sort_by_key(|u| u.created_at);
         Ok(out)
+    }
+
+    async fn mark_user_email_verified(&self, user_id: Uuid) -> Result<bool> {
+        let mut g = self.inner.write().await;
+        let Some(u) = g.users.get_mut(&user_id) else {
+            return Ok(false);
+        };
+        if u.email_verified_at.is_none() {
+            u.email_verified_at = Some(Utc::now());
+        }
+        Ok(true)
+    }
+
+    async fn create_verification_token(
+        &self,
+        user_id: Option<Uuid>,
+        email: &str,
+        purpose: &str,
+        token_hash: &str,
+        ip_address: Option<&str>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<VerificationTokenRecord> {
+        let mut g = self.inner.write().await;
+        let clean_email = email.trim().to_lowercase();
+        let now = Utc::now();
+        for existing in g.verification_tokens.iter_mut() {
+            if existing.email == clean_email
+                && existing.purpose == purpose
+                && existing.used_at.is_none()
+            {
+                existing.used_at = Some(now);
+            }
+        }
+        let rec = VerificationTokenRecord {
+            id: Uuid::new_v4(),
+            user_id,
+            email: clean_email,
+            purpose: purpose.to_string(),
+            token_hash: token_hash.to_string(),
+            attempts: 0,
+            expires_at,
+            used_at: None,
+            ip_address: ip_address.map(String::from),
+            created_at: now,
+        };
+        g.verification_tokens.push(rec.clone());
+        Ok(rec)
+    }
+
+    async fn consume_verification_token(
+        &self,
+        purpose: &str,
+        token_hash: &str,
+    ) -> Result<Option<VerificationTokenRecord>> {
+        let mut g = self.inner.write().await;
+        let now = Utc::now();
+        for rec in g.verification_tokens.iter_mut() {
+            if rec.purpose == purpose
+                && rec.token_hash == token_hash
+                && rec.used_at.is_none()
+                && now < rec.expires_at
+            {
+                rec.used_at = Some(now);
+                return Ok(Some(rec.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn verify_and_consume_email_otp(
+        &self,
+        email: &str,
+        token_hash: &str,
+        max_attempts: i32,
+    ) -> Result<OtpVerifyOutcome> {
+        let mut g = self.inner.write().await;
+        let clean_email = email.trim().to_lowercase();
+        let now = Utc::now();
+
+        let Some(rec) = g.verification_tokens.iter_mut().rev().find(|r| {
+            r.purpose == "email_otp"
+                && r.email == clean_email
+                && r.used_at.is_none()
+                && now < r.expires_at
+                && r.attempts < max_attempts
+        }) else {
+            return Ok(OtpVerifyOutcome::ExhaustedOrExpired);
+        };
+
+        let matched = bool::from(rec.token_hash.as_bytes().ct_eq(token_hash.as_bytes()));
+        if matched {
+            rec.used_at = Some(now);
+            return Ok(OtpVerifyOutcome::Verified(rec.clone()));
+        }
+
+        rec.attempts += 1;
+        let remaining = (max_attempts - rec.attempts).max(0);
+        if remaining == 0 {
+            rec.used_at = Some(now);
+            Ok(OtpVerifyOutcome::ExhaustedOrExpired)
+        } else {
+            Ok(OtpVerifyOutcome::Invalid {
+                remaining_attempts: remaining,
+            })
+        }
+    }
+
+    async fn upsert_user_identity(
+        &self,
+        user_id: Uuid,
+        provider: &str,
+        provider_user_id: &str,
+        email: Option<&str>,
+        profile: Value,
+    ) -> Result<UserIdentityRecord> {
+        let mut g = self.inner.write().await;
+        let clean_provider = provider.trim().to_lowercase();
+        let now = Utc::now();
+
+        if let Some(existing) = g
+            .user_identities
+            .iter_mut()
+            .find(|i| i.provider == clean_provider && i.provider_user_id == provider_user_id)
+        {
+            if existing.user_id != user_id {
+                return Err(AuthNZError::Conflict(
+                    "This external identity is already linked to another account.".into(),
+                ));
+            }
+            if let Some(e) = email {
+                existing.email = Some(e.trim().to_lowercase());
+            }
+            existing.profile = profile;
+            existing.last_used_at = now;
+            return Ok(existing.clone());
+        }
+
+        let rec = UserIdentityRecord {
+            id: Uuid::new_v4(),
+            user_id,
+            provider: clean_provider,
+            provider_user_id: provider_user_id.to_string(),
+            email: email.map(|e| e.trim().to_lowercase()),
+            profile,
+            created_at: now,
+            last_used_at: now,
+        };
+        g.user_identities.push(rec.clone());
+        Ok(rec)
+    }
+
+    async fn get_user_identity_by_provider(
+        &self,
+        provider: &str,
+        provider_user_id: &str,
+    ) -> Result<Option<UserIdentityRecord>> {
+        let g = self.inner.read().await;
+        let clean_provider = provider.trim().to_lowercase();
+        Ok(g.user_identities
+            .iter()
+            .find(|i| i.provider == clean_provider && i.provider_user_id == provider_user_id)
+            .cloned())
+    }
+
+    async fn list_user_identities(&self, user_id: Uuid) -> Result<Vec<UserIdentityRecord>> {
+        let g = self.inner.read().await;
+        let mut out: Vec<UserIdentityRecord> = g
+            .user_identities
+            .iter()
+            .filter(|i| i.user_id == user_id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|i| i.created_at);
+        Ok(out)
+    }
+
+    async fn delete_user_identity(
+        &self,
+        user_id: Uuid,
+        id_or_provider: &str,
+    ) -> Result<Option<UserIdentityRecord>> {
+        let mut g = self.inner.write().await;
+        let idx = if let Ok(target_id) = Uuid::parse_str(id_or_provider.trim()) {
+            g.user_identities
+                .iter()
+                .position(|i| i.user_id == user_id && i.id == target_id)
+        } else {
+            let clean_provider = id_or_provider.trim().to_lowercase();
+            g.user_identities
+                .iter()
+                .position(|i| i.user_id == user_id && i.provider == clean_provider)
+        };
+        Ok(idx.map(|pos| g.user_identities.remove(pos)))
     }
 
     async fn create_password_reset_token(

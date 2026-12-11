@@ -1,5 +1,5 @@
 use authnz_core::{device::hash_token_sha256, AuthNZError, TokenType};
-use authnz_store::{CreateUserInput, NewAuditEvent, UpdateUserInput};
+use authnz_store::{CreateUserInput, NewAuditEvent, UpdateUserInput, UserRecord};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
@@ -160,6 +160,36 @@ async fn register(
 
     state.cache.cache_user(&user).await;
     let client_ip = client_ip_from_headers(&headers);
+
+    if state.config.email_verification_send_on_register {
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let raw_token = URL_SAFE_NO_PAD.encode(raw);
+        let token_hash = hash_token_sha256(&raw_token);
+        let ttl_mins = state.config.email_verification_ttl_minutes.max(5);
+        let expires_at = Utc::now() + Duration::minutes(ttl_mins);
+        if state
+            .store
+            .create_verification_token(
+                Some(user.id),
+                &user.email,
+                "email_verify",
+                &token_hash,
+                Some(&client_ip),
+                expires_at,
+            )
+            .await
+            .is_ok()
+        {
+            state.email.spawn_email_verification(
+                user.email.clone(),
+                user.username.clone(),
+                raw_token,
+                ttl_mins,
+            );
+        }
+    }
+
     let _ = state
         .store
         .record_audit(NewAuditEvent {
@@ -278,11 +308,6 @@ async fn login(
     ValidatedJson(req): ValidatedJson<LoginRequest>,
 ) -> Result<Response, ApiError> {
     let client_ip = client_ip_from_headers(&headers);
-    let user_agent = headers
-        .get("user-agent")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
     let clean_ident = req.identifier.trim().to_lowercase();
 
     if !state
@@ -356,6 +381,19 @@ async fn login(
 
     state.cache.clear_login_failures(&uid_str).await;
 
+    // Email verification enforcement (checked AFTER password verification to prevent enumeration)
+    if state.config.require_email_verification && !user.is_email_verified() {
+        state
+            .metrics
+            .record_auth_attempt("email_unverified", "password");
+        return Err(ApiError::custom(
+            StatusCode::FORBIDDEN,
+            "EMAIL_NOT_VERIFIED",
+            "Email Verification Required",
+            "Please verify your email address before signing in.",
+        ));
+    }
+
     // Transparent zero-downtime password rehash upgrade if needed
     if state.hasher.needs_rehash(&user.hashed_password, None) {
         if let Ok(upgraded) = state.hash_password_blocking(req.password.clone()).await {
@@ -373,6 +411,25 @@ async fn login(
         }
     }
 
+    issue_login_or_mfa_response(&state, &user, &headers, "password").await
+}
+
+/// Shared MFA check, trusted-device evaluation, JWT/session minting, audit, and cookie helper
+/// used by password login, Magic Link verification, and Email OTP verification.
+pub(crate) async fn issue_login_or_mfa_response(
+    state: &Arc<AppState>,
+    user: &UserRecord,
+    headers: &HeaderMap,
+    auth_method: &str,
+) -> Result<Response, ApiError> {
+    let client_ip = client_ip_from_headers(headers);
+    let user_agent = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let uid_str = user.id.to_string();
+
     // Check MFA & Trusted Device bypass
     let mfa_enabled = user
         .metadata
@@ -387,7 +444,7 @@ async fn login(
 
     let mut mfa_skipped = false;
     let mut trusted_dev_json: Option<Value> = None;
-    let presented_dev_token = extract_cookie(&headers, "trusted_device");
+    let presented_dev_token = extract_cookie(headers, "trusted_device");
 
     if mfa_enabled {
         if let Some(ref raw_dev) = presented_dev_token {
@@ -421,7 +478,7 @@ async fn login(
                 .await;
             state
                 .metrics
-                .record_auth_attempt("mfa_required", "password");
+                .record_auth_attempt("mfa_required", auth_method);
             return Ok((
                 StatusCode::OK,
                 Json(json!({
@@ -458,7 +515,7 @@ async fn login(
         .create_session(&uid_str, json!({"roles": user.roles}), 3600)
         .await;
 
-    state.metrics.record_auth_attempt("success", "password");
+    state.metrics.record_auth_attempt("success", auth_method);
     let _ = state
         .store
         .record_audit(NewAuditEvent {
@@ -471,21 +528,21 @@ async fn login(
             severity: "INFO".into(),
             subject_id: Some(uid_str.clone()),
             action: Some("login".into()),
-            resource: Some("auth/login".into()),
+            resource: Some(format!("auth/{auth_method}")),
             reason: None,
             ip_address: Some(client_ip),
             user_agent: Some(user_agent),
-            metadata: json!({"method": "password", "mfa_skipped": mfa_skipped}),
+            metadata: json!({"method": auth_method, "mfa_skipped": mfa_skipped}),
         })
         .await;
 
     crate::webhooks::emit_event(
-        &state,
+        state,
         "user.login",
         json!({
             "user_id": uid_str,
             "email": user.email,
-            "method": "password",
+            "method": auth_method,
             "mfa_skipped": mfa_skipped,
         }),
     )
@@ -497,6 +554,7 @@ async fn login(
         "name": user.display_name(),
         "username": user.username,
         "email": user.email,
+        "email_verified": user.is_email_verified(),
         "avatar_url": user.avatar_url(),
         "access_token": access_token,
         "refresh_token": refresh_token,
@@ -514,13 +572,13 @@ async fn login(
     append_auth_cookies(
         resp.headers_mut(),
         &state.config,
-        &headers,
+        headers,
         &access_token,
         Some(&refresh_token),
     );
     if mfa_skipped {
         if let Some(raw_dev) = presented_dev_token {
-            append_trusted_device_cookie(resp.headers_mut(), &state.config, &headers, &raw_dev);
+            append_trusted_device_cookie(resp.headers_mut(), &state.config, headers, &raw_dev);
         }
     }
     Ok(resp)
@@ -833,6 +891,23 @@ async fn reset_password(
     };
 
     let uid_str = uid.to_string();
+    // Ensure passwordless / OAuth-provisioned accounts now record `password_set: true`
+    if let Ok(Some(u)) = state.store.get_user_by_id(uid).await {
+        if !u.has_password() {
+            let mut meta = u.metadata.as_object().cloned().unwrap_or_default();
+            meta.insert("password_set".into(), json!(true));
+            let _ = state
+                .store
+                .update_user(
+                    uid,
+                    UpdateUserInput {
+                        metadata: Some(Value::Object(meta)),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+    }
     state.cache.invalidate_user_cache(uid, true).await;
     state.cache.delete_all_user_sessions(&uid_str).await;
     state.cache.clear_login_failures(&uid_str).await;
@@ -866,6 +941,8 @@ async fn get_my_profile(
         "name": safe_name,
         "username": user.username,
         "email": user.email,
+        "email_verified": user.is_email_verified(),
+        "email_verified_at": user.email_verified_at.map(|d| d.to_rfc3339()),
         "avatar_url": safe_avatar,
         "roles": user.roles,
         "metadata": safe_meta,
@@ -877,6 +954,8 @@ async fn get_my_profile(
         "name": safe_name,
         "username": user.username,
         "email": user.email,
+        "email_verified": user.is_email_verified(),
+        "email_verified_at": user.email_verified_at.map(|d| d.to_rfc3339()),
         "avatar_url": safe_avatar,
         "roles": user.roles,
         "metadata": safe_meta,

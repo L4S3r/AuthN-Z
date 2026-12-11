@@ -694,6 +694,11 @@ fn parse_cached_user_json(raw: &str) -> std::result::Result<UserRecord, String> 
                 .collect()
         })
         .unwrap_or_default();
+    let email_verified_at = val
+        .get("email_verified_at")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc));
     Ok(UserRecord {
         id,
         username: val
@@ -712,6 +717,7 @@ fn parse_cached_user_json(raw: &str) -> std::result::Result<UserRecord, String> 
             .unwrap_or("")
             .to_string(),
         is_active,
+        email_verified_at,
         created_at,
         roles,
         metadata: val
@@ -737,6 +743,7 @@ mod tests {
             email: "cache_user@example.com".into(),
             hashed_password: "hash".into(),
             is_active: true,
+            email_verified_at: None,
             created_at: Utc::now(),
             roles: vec!["user".into()],
             metadata: serde_json::json!({}),

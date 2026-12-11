@@ -64,12 +64,22 @@ pub struct AppConfig {
     pub http_cache_max_age: u64,
     pub http_cache_stale_while_revalidate: u64,
 
+    // Email Verification, Passwordless & Account Linking
+    pub require_email_verification: bool,
+    pub email_verification_send_on_register: bool,
+    pub email_verification_ttl_minutes: i64,
+    pub magic_link_allow_signup: bool,
+    pub magic_link_ttl_minutes: i64,
+    pub oauth_auto_link_by_email: bool,
+
     // SMTP Email Delivery (lettre)
     pub smtp_host: Option<String>,
     pub smtp_port: u16,
     pub smtp_user: Option<String>,
     pub smtp_password: Option<String>,
     pub smtp_from: String,
+    /// Testing-only JSONL outbox capture path (strictly ignored outside `ENVIRONMENT=testing`).
+    pub test_email_outbox_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,11 +264,27 @@ impl AppConfig {
             user_cache_l1_ttl_seconds: env_parse("USER_CACHE_L1_TTL_SECONDS", 30),
             http_cache_max_age: env_parse("HTTP_CACHE_MAX_AGE", 60),
             http_cache_stale_while_revalidate: env_parse("HTTP_CACHE_STALE_WHILE_REVALIDATE", 300),
+            require_email_verification: env_bool("REQUIRE_EMAIL_VERIFICATION", false),
+            email_verification_send_on_register: env_bool(
+                "EMAIL_VERIFICATION_SEND_ON_REGISTER",
+                true,
+            ),
+            email_verification_ttl_minutes: env_parse("EMAIL_VERIFICATION_TTL_MINUTES", 1440),
+            magic_link_allow_signup: env_bool("MAGIC_LINK_ALLOW_SIGNUP", false),
+            magic_link_ttl_minutes: env_parse("MAGIC_LINK_TTL_MINUTES", 15),
+            oauth_auto_link_by_email: env_bool("OAUTH_AUTO_LINK_BY_EMAIL", true),
             smtp_host: env::var("SMTP_HOST").ok().filter(|s| !s.trim().is_empty()),
             smtp_port: env_parse("SMTP_PORT", 587),
             smtp_user: env::var("SMTP_USER").ok().filter(|s| !s.trim().is_empty()),
             smtp_password: env::var("SMTP_PASSWORD").ok().filter(|s| !s.is_empty()),
             smtp_from: env_str("SMTP_FROM", "Auth N&Z <no-reply@authnz.local>"),
+            test_email_outbox_path: if is_test {
+                env::var("AUTHNZ_TEST_OUTBOX_FILE")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            },
         }
     }
 
