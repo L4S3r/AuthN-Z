@@ -14,6 +14,7 @@ default-members = [
     "crates/authnz-cli",
 ]
 exclude = [
+    "bindings/c",
     "bindings/node",
     "bindings/wasm",
 ]

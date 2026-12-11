@@ -10,8 +10,8 @@ description: >-
 
 - **Rust Standalone Binary & Workspace**: `authnz` ([`crates/authnz-core`](../../crates/authnz-core), [`crates/authnz-store`](../../crates/authnz-store), [`crates/authnz-server`](../../crates/authnz-server), [`crates/authnz-cli`](../../crates/authnz-cli))
 - **Language-Agnostic Surface**: EdDSA JWKS (`/.well-known/jwks.json`), OIDC Discovery (`/.well-known/openid-configuration`), RFC 7662 Introspection (`POST /oauth/introspect`), Reverse-Proxy Forward-Auth (`GET /authz/forward` + [`policies/routes.yaml`](../../policies/routes.yaml)), Authorization API (`POST /authz/check`, `POST /authz/check/batch`), Standard Webhooks + synchronous `oauth.provision`, async SMTP (`lettre`)
-- **Native Bindings**: PyO3 ([`bindings/python`](../../bindings/python) → `auth_nz._core`), napi-rs ([`bindings/node`](../../bindings/node)), verify-only WASM ([`bindings/wasm`](../../bindings/wasm))
-- **Polyglot SDKs**: TypeScript/Node ([`sdks/typescript`](../../sdks/typescript)), Go ([`sdks/go`](../../sdks/go)), Python v2.0 ([`auth_nz`](../../auth_nz), PyPI `l4s3r-authnz` v2.0.0)
+- **Native Bindings**: PyO3 ([`bindings/python`](../../bindings/python) → `auth_nz._core`), napi-rs ([`bindings/node`](../../bindings/node)), verify-only WASM ([`bindings/wasm`](../../bindings/wasm)), C/C++/Universal FFI ([`bindings/c`](../../bindings/c))
+- **Polyglot SDKs**: TypeScript/Node ([`sdks/typescript`](../../sdks/typescript)), Go ([`sdks/go`](../../sdks/go)), Python v2.0 ([`auth_nz`](../../auth_nz), PyPI `l4s3r-authnz` v2.0.0), C# / .NET 8 ([`sdks/dotnet`](../../sdks/dotnet)), Java 17 / Spring Boot ([`sdks/java`](../../sdks/java)), PHP 8.2 / Laravel ([`sdks/php`](../../sdks/php)), Ruby 3.1 / Rack / Rails ([`sdks/ruby`](../../sdks/ruby))
 - **Extracted Domain App**: TaskTracker ([`apps/tasktracker`](../../apps/tasktracker))
 - **Integration Guide**: [`docs/integration/language-agnostic.md`](../../docs/integration/language-agnostic.md)
 

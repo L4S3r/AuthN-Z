@@ -1,0 +1,20 @@
+{
+  "name": "l4s3r/authnz-sdk",
+  "description": "Zero-dependency PHP 8.2+ EdDSA JWKS verifier, RFC 7662 client, Standard Webhooks verifier, and Laravel/PSR middleware for Auth N&Z v2.0.",
+  "type": "library",
+  "license": "MIT",
+  "version": "2.0.0",
+  "require": {
+    "php": ">=8.2",
+    "ext-json": "*",
+    "ext-sodium": "*"
+  },
+  "autoload": {
+    "psr-4": {
+      "L4s3r\\AuthNZ\\": "src/"
+    }
+  },
+  "scripts": {
+    "test": "php tests/AuthNZTest.php"
+  }
+}

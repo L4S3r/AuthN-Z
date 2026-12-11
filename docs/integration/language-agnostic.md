@@ -101,9 +101,36 @@ async def me(claims = Depends(require_auth(verifier, client))):
     return {"sub": claims["sub"], "roles": claims.get("roles", [])}
 ```
 
+### C# / .NET 8+ / ASP.NET Core ([`sdks/dotnet`](../../sdks/dotnet))
+
+```csharp
+var verifier = new JwksVerifier("http://authnz:8000");
+var client = new AuthNZClient("http://authnz:8000");
+app.UseAuthNZ(new AuthNZMiddlewareOptions { Verifier = verifier, Client = client, RequiredRole = "viewer" });
+```
+
+### Java 17+ / Spring Boot 3 ([`sdks/java`](../../sdks/java))
+
+```java
+var filter = new AuthNZServletFilter(new JwksVerifier("http://authnz:8000"), new AuthNZClient("http://authnz:8000"), "viewer");
+```
+
+### PHP 8.2+ / Laravel ([`sdks/php`](../../sdks/php))
+
+```php
+$mw = new \L4s3r\AuthNZ\Middleware(new \L4s3r\AuthNZ\JwksVerifier('http://authnz:8000'), requiredRole: 'viewer');
+```
+
+### Ruby 3.1+ / Rack / Rails ([`sdks/ruby`](../../sdks/ruby))
+
+```ruby
+use AuthNZ::RackMiddleware, verifier: AuthNZ::JwksVerifier.new("http://authnz:8000"), required_role: "viewer"
+```
+
 ### Embedded Native Libraries
 
 - **Rust (Axum)**: Embed `authnz_server::build_router(state)` directly inside your Axum router ([`crates/authnz-server`](../../crates/authnz-server)).
 - **Python (PyO3)**: [`bindings/python`](../../bindings/python) compiles `auth_nz._core` for zero-overhead password hashing, JWKS verification, TOTP, webhooks, and policy evaluation.
 - **Node.js (napi-rs)**: [`bindings/node`](../../bindings/node) (`@l4s3r/authnz`).
 - **WebAssembly / Edge (wasm-bindgen)**: [`bindings/wasm`](../../bindings/wasm) (`@l4s3r/authnz-wasm`, verify-only for Cloudflare Workers / Deno / browsers).
+- **C / C++ / Universal FFI**: [`bindings/c`](../../bindings/c) (`libauthnz_ffi` + [`include/authnz.h`](../../bindings/c/include/authnz.h)).

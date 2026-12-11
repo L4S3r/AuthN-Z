@@ -25,8 +25,10 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test -- --nocapture
 
-      - name: Verify Node (napi-rs) and WASM (wasm-bindgen) bindings compile
+      - name: Verify C FFI, Node (napi-rs), and WASM (wasm-bindgen) bindings
         run: |
+          cargo test --manifest-path bindings/c/Cargo.toml
+          cargo clippy --manifest-path bindings/c/Cargo.toml --all-targets -- -D warnings
           cargo check --manifest-path bindings/node/Cargo.toml
           cargo check --manifest-path bindings/wasm/Cargo.toml
 
@@ -91,6 +93,23 @@ jobs:
         with:
           go-version: "1.22"
 
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
       - name: Install Python SDK & test dependencies and build PyO3 native core
         run: |
           pip install maturin -r requirements.txt
@@ -115,6 +134,11 @@ jobs:
           node --test sdks/typescript/test/sdk.test.ts
           pytest tests -v
           pytest apps/tasktracker/tests -v
+          dotnet test sdks/dotnet/tests/L4s3r.AuthNZ.Tests/L4s3r.AuthNZ.Tests.csproj
+          javac -d sdks/java/out sdks/java/src/main/java/dev/authnz/*.java sdks/java/src/test/java/dev/authnz/AuthNZSelfTest.java
+          java -cp sdks/java/out dev.authnz.AuthNZSelfTest
+          php sdks/php/tests/AuthNZTest.php
+          ruby sdks/ruby/test/test_authnz.rb
 
       - name: Run Go SDK tests
         working-directory: sdks/go

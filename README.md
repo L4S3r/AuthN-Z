@@ -8,7 +8,7 @@
 
 > "I don't care if the user exists; I care if they are authorized to perform this specific action."
 
-**Auth N&Z v2.0** is a production-grade, **language-agnostic** Identity and Access Management (IAM) engine written in **Rust** (`axum`, `sqlx`, `moka`, `redis`, `lettre`) with full v1 PostgreSQL/Redis/crypto compatibility, asymmetric EdDSA JWKS, reverse-proxy forward-auth, RFC 7662 token introspection, Standard Webhooks, polyglot SDKs (**TypeScript**, **Go**, **Python**), and native embedded libraries (**Rust Axum**, **PyO3**, **napi-rs**, **WASM**).
+**Auth N&Z v2.0** is a production-grade, **language-agnostic** Identity and Access Management (IAM) engine written in **Rust** (`axum`, `sqlx`, `moka`, `redis`, `lettre`) with full v1 PostgreSQL/Redis/crypto compatibility, asymmetric EdDSA JWKS, reverse-proxy forward-auth, RFC 7662 token introspection, Standard Webhooks, polyglot SDKs (**TypeScript**, **Go**, **Python**, **C# / .NET**, **Java / Spring Boot**, **PHP / Laravel**, **Ruby / Rails**), and native embedded libraries (**Rust Axum**, **PyO3**, **napi-rs**, **WASM**, **C/C++ FFI**).
 
 > Looking to integrate from **Node.js, Go, Python, Rust, Java, C#, PHP, Ruby, or Edge Workers**? Read the [Language-Agnostic Integration Guide](docs/integration/language-agnostic.md).
 
@@ -67,10 +67,15 @@ Auth N&Z/
 ├── bindings/
 │   ├── python/                # PyO3 native extension (`auth_nz._core`) bundled into `l4s3r-authnz` wheels via maturin
 │   ├── node/                  # napi-rs native addon (`@l4s3r/authnz`)
-│   └── wasm/                  # wasm-bindgen verify-only edge bindings (`@l4s3r/authnz-wasm`)
+│   ├── wasm/                  # wasm-bindgen verify-only edge bindings (`@l4s3r/authnz-wasm`)
+│   └── c/                     # C / C++ / Universal FFI (`cdylib` + `staticlib` + `include/authnz.h`)
 ├── sdks/
 │   ├── typescript/            # Zero-dependency TypeScript/Node SDK + Express/Fastify middleware
-│   └── go/                    # Zero-dependency Go stdlib SDK + net/http middleware
+│   ├── go/                    # Zero-dependency Go stdlib SDK + net/http middleware
+│   ├── dotnet/                # C# / .NET 8+ / ASP.NET Core SDK + middleware (`L4s3r.AuthNZ`)
+│   ├── java/                  # Zero-dependency Java 17+ / Spring Boot 3 SDK + Servlet filter
+│   ├── php/                   # Zero-dependency PHP 8.2+ (libsodium) / Laravel SDK + middleware
+│   └── ruby/                  # Zero-dependency Ruby 3.1+ (OpenSSL 3) / Rack / Rails gem
 ├── auth_nz/                   # Python v2.0 package (`JWKSVerifier`, `AuthNZClient`, `require_auth`, `AuthNZUserMixin`, PyO3 core)
 ├── policies/
 │   ├── rules.json             # Declarative RBAC and ABAC rule definitions
@@ -177,28 +182,20 @@ async def admin_purge(claims=Depends(require_role(verifier, "admin", client))):
 
 Need extra columns on `users` in a shared PostgreSQL database? Inherit `auth_nz.AuthNZUserMixin` on `auth_nz.Base` (nullable or defaulted columns only; Rust never runs `SELECT *`).
 
-### Pattern C: TypeScript / Node.js ([`sdks/typescript`](sdks/typescript)) & Go ([`sdks/go`](sdks/go))
+### Pattern C: Polyglot SDKs (TypeScript, Go, C#/.NET, Java, PHP, Ruby)
 
-```ts
-import { AuthNZClient, JWKSVerifier, expressRequireAuth } from "@l4s3r/authnz-sdk";
-
-const verifier = new JWKSVerifier("http://authnz:8000");
-const client = new AuthNZClient({ baseUrl: "http://authnz:8000" });
-
-app.get("/api/admin", expressRequireAuth({ verifier, client, requiredRole: "admin" }), (req, res) => {
-  res.json({ sub: req.authnz?.sub, roles: req.authnz?.roles });
-});
-```
-
-```go
-verifier := authnz.NewJWKSVerifier("http://authnz:8000", 5*time.Minute)
-mux.Handle("/api/admin", authnz.RequireAuth(verifier, "admin")(adminHandler))
-```
+All SDKs verify EdDSA tokens locally via `/.well-known/jwks.json`, call `/oauth/introspect` & `/authz/check`, verify Standard Webhooks in constant time, and provide framework middleware:
+- **TypeScript / Node.js:** [`sdks/typescript`](sdks/typescript) (Express / Fastify)
+- **Go:** [`sdks/go`](sdks/go) (`net/http`)
+- **C# / .NET 8+:** [`sdks/dotnet`](sdks/dotnet) (ASP.NET Core `UseAuthNZ`)
+- **Java 17+ / Spring Boot 3:** [`sdks/java`](sdks/java) (`AuthNZServletFilter`)
+- **PHP 8.2+ / Laravel:** [`sdks/php`](sdks/php) (built-in `ext-sodium`)
+- **Ruby 3.1+ / Rails / Rack:** [`sdks/ruby`](sdks/ruby) (`AuthNZ::RackMiddleware`)
 
 ### Pattern D: Embedded Rust Axum Router & Native Bindings
 
 - **Rust hosts:** embed `authnz_server::build_router(state)` directly into any Axum application ([`crates/authnz-server`](crates/authnz-server)).
-- **Native crypto/policy libraries:** see [`bindings/README.md`](bindings/README.md) for PyO3 (`auth_nz._core`), napi-rs (`@l4s3r/authnz`), and verify-only WASM (`@l4s3r/authnz-wasm`).
+- **Native crypto/policy libraries:** see [`bindings/README.md`](bindings/README.md) for PyO3 (`auth_nz._core`), napi-rs (`@l4s3r/authnz`), verify-only WASM (`@l4s3r/authnz-wasm`), and C/C++/Universal FFI ([`bindings/c/include/authnz.h`](bindings/c/include/authnz.h)).
 
 ---
 

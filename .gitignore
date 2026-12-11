@@ -20,3 +20,10 @@ target/
 **/*.rs.bk
 *.pyd
 *.so
+
+*.dylib
+*.dll
+sdks/dotnet/**/bin/
+sdks/dotnet/**/obj/
+sdks/java/out/
+*.class

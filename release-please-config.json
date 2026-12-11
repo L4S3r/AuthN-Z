@@ -50,9 +50,28 @@
           "jsonpath": "$.version"
         },
         {
+          "type": "toml",
+          "path": "bindings/c/Cargo.toml",
+          "jsonpath": "$.package.version"
+        },
+        {
           "type": "json",
           "path": "sdks/typescript/package.json",
           "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "sdks/php/composer.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "xml",
+          "path": "sdks/dotnet/src/L4s3r.AuthNZ/L4s3r.AuthNZ.csproj",
+          "xpath": "//Project/PropertyGroup/Version"
+        },
+        {
+          "type": "pom",
+          "path": "sdks/java/pom.xml"
         }
       ]
     }
