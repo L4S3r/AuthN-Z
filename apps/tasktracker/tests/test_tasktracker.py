@@ -212,6 +212,7 @@ async def test_task_repository_assignee_email_wildcard_escaping():
     repo = TaskRepository()
     mock_sess = CapturingSession()
     await repo.list_tasks(assignee_email="alice_smith@co.com", session=mock_sess)
+    compiled = mock_sess.statements[1].compile(dialect=postgresql.dialect())
     compiled_sql = str(
         mock_sess.statements[1].compile(
             dialect=postgresql.dialect(),
@@ -219,16 +220,17 @@ async def test_task_repository_assignee_email_wildcard_escaping():
         )
     )
     assert "lower(tasks.assignee_email) = 'alice_smith@co.com'" in compiled_sql
-    assert "alice\\\\_smith@co.com" in compiled_sql
-    assert "ESCAPE '\\\\'" in compiled_sql
+    assert any(v == r'%"alice\_smith@co.com"%' for v in compiled.params.values())
+    assert "ESCAPE '\\'" in compiled_sql or "ESCAPE '\\\\'" in compiled_sql
 
     mock_sess2 = CapturingSession()
     await repo.list_tasks(assignee_email=r"100%_val\id@co.com", session=mock_sess2)
+    compiled2 = mock_sess2.statements[1].compile(dialect=postgresql.dialect())
     compiled_sql2 = str(
         mock_sess2.statements[1].compile(
             dialect=postgresql.dialect(),
             compile_kwargs={"literal_binds": True},
         )
     )
-    assert r"100\%" in compiled_sql2 or r"100\\%" in compiled_sql2
+    assert any(v == r'%"100\%\_val\\id@co.com"%' for v in compiled2.params.values())
     assert "ESCAPE" in compiled_sql2
