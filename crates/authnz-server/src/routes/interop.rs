@@ -5,7 +5,7 @@
 //! - `GET /authz/forward` (Nginx `auth_request`, Traefik ForwardAuth, Caddy `forward_auth`, Envoy `ext_authz`
 //!   with `policies/routes.yaml` route-to-permission/role/public resolution)
 //! - `POST /authz/check` & `POST /authz/check/batch` (language-neutral RBAC/ABAC/OPA authorization API)
-//! - `GET/POST /admin/service-clients`, `GET/POST /admin/webhooks` (superadmin provisioning)
+//! - `GET/POST /admin/service-clients`, `GET/POST /admin/webhooks`, `GET /admin/keys`, `POST /admin/keys/rotate` (superadmin provisioning)
 //! - `GET /openapi.json` & `GET /docs` (OpenAPI schema & interactive Swagger UI)
 
 use authnz_store::{ServiceClientRecord, WebhookEndpointRecord};
@@ -49,12 +49,15 @@ pub fn router() -> Router<Arc<AppState>> {
             get(list_service_clients).post(create_service_client),
         )
         .route("/admin/webhooks", get(list_webhooks).post(create_webhook))
+        .route("/admin/keys", get(list_signing_keys))
+        .route("/admin/keys/rotate", post(rotate_signing_key))
         .route("/openapi.json", get(openapi_json))
         .route("/docs", get(swagger_docs))
 }
 
 async fn jwks_endpoint(State(state): State<Arc<AppState>>) -> Response {
-    let body = serde_json::to_value(state.jwt.jwks()).unwrap_or_else(|_| json!({"keys": []}));
+    let jwks = state.jwt.read().await.jwks();
+    let body = serde_json::to_value(jwks).unwrap_or_else(|_| json!({"keys": []}));
     let mut resp = (StatusCode::OK, Json(body)).into_response();
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -209,7 +212,7 @@ async fn token_introspect(
     if state.cache.is_token_revoked(&req.token).await {
         return Ok(Json(json!({ "active": false })));
     }
-    let Ok(claims) = state.jwt.decode_and_verify(&req.token) else {
+    let Ok(claims) = state.jwt.read().await.decode_and_verify(&req.token) else {
         return Ok(Json(json!({ "active": false })));
     };
     if state.cache.is_token_revoked(&claims.jti).await {
@@ -585,6 +588,72 @@ async fn create_webhook(
             "events": rec.events,
             "is_sync": rec.is_sync,
             "timeout_ms": rec.timeout_ms,
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RotateKeyRequest {
+    #[serde(default)]
+    kid: Option<String>,
+}
+
+async fn list_signing_keys(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+) -> Result<Json<Value>, ApiError> {
+    if !state.has_global_role(&principal.user, "superadmin").await {
+        return Err(ApiError::forbidden("Superadmin role required."));
+    }
+    let keys = state.store.list_signing_keys().await?;
+    let active_in_memory = state.jwt.read().await.active_kid().map(String::from);
+    let items: Vec<Value> = keys
+        .into_iter()
+        .map(|k| {
+            json!({
+                "kid": k.kid,
+                "algorithm": k.algorithm,
+                "is_active": k.is_active,
+                "created_at": k.created_at.to_rfc3339(),
+                "retired_at": k.retired_at.map(|dt| dt.to_rfc3339()),
+                "public_jwk": k.public_jwk,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "status": "SUCCESS",
+        "active_kid": active_in_memory,
+        "keys": items,
+    })))
+}
+
+async fn rotate_signing_key(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    if !state.has_global_role(&principal.user, "superadmin").await {
+        return Err(ApiError::forbidden("Superadmin role required."));
+    }
+    let req: RotateKeyRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        RotateKeyRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(format!("Invalid JSON payload: {e}")))?
+    };
+
+    let outcome = state
+        .rotate_signing_key(req.kid, Some(principal.user.id.to_string()))
+        .await?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "status": "ROTATED",
+            "active_kid": outcome.active_kid,
+            "retired_previous_keys": outcome.retired_previous_keys,
+            "public_jwk": outcome.public_jwk,
+            "cluster_notified": outcome.cluster_notified,
         })),
     )
         .into_response())

@@ -154,6 +154,11 @@ impl JwtService {
         }
     }
 
+    /// Active asymmetric Ed25519 signing key identifier (`kid`), if configured.
+    pub fn active_kid(&self) -> Option<&str> {
+        self.ed25519_primary.as_ref().map(|p| p.kid.as_str())
+    }
+
     pub fn jwks(&self) -> Jwks {
         let mut keys = Vec::new();
         if let Some(primary) = &self.ed25519_primary {

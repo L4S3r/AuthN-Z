@@ -69,6 +69,7 @@ jobs:
       JWT_USE_ED25519: "true"
       JWT_SECRET_KEY: test_ci_super_secret_jwt_key_1234567890
       AUTHNZ_KEY_ENCRYPTION_KEY: test_ci_key_encryption_secret_32_bytes
+      SIGNING_KEYS_REFRESH_INTERVAL_SECONDS: "3600"
       AUTHNZ_ISSUER_URL: http://127.0.0.1:8099
       WEBAUTHN_RP_ID: localhost
       FRONTEND_URL: http://localhost:3000
@@ -120,6 +121,7 @@ jobs:
         run: |
           cargo build --bin authnz
           ./target/debug/authnz migrate
+          ./target/debug/authnz seed-admin --username ciadmin --email ciadmin@example.com --password "CiSuperAdminPassword!2026"
 
       - name: Run full HTTP contract suite + TypeScript SDK + Python v2 SDK against live Rust server
         run: |
@@ -147,7 +149,26 @@ jobs:
             exit 1
           fi
           export AUTHNZ_BASE_URL=http://127.0.0.1:8099
+          export AUTHNZ_SUPERADMIN_EMAIL=ciadmin@example.com
+          export AUTHNZ_SUPERADMIN_PASSWORD="CiSuperAdminPassword!2026"
           pytest -c contract/pytest.ini contract/tests -v
+          # Verify CLI `authnz keys rotate` hot-reloads the running server via Redis Pub/Sub without restart
+          ROT_OUT=$(./target/debug/authnz keys rotate --kid ed25519-ci-cli-pubsub)
+          echo "$ROT_OUT"
+          echo "$ROT_OUT" | grep -q '"cluster_notified": true'
+          python - <<'PY'
+          import json, time, urllib.request
+          deadline = time.monotonic() + 5.0
+          while time.monotonic() < deadline:
+              with urllib.request.urlopen("http://127.0.0.1:8099/.well-known/jwks.json", timeout=2) as r:
+                  kids = {k["kid"] for k in json.loads(r.read())["keys"]}
+                  if "ed25519-ci-cli-pubsub" in kids:
+                      print("CLI -> Redis Pub/Sub live JWKS hot-reload verified:", sorted(kids))
+                      break
+              time.sleep(0.1)
+          else:
+              raise SystemExit("Timed out waiting for live JWKS hot-reload from CLI Redis Pub/Sub")
+          PY
           node --test sdks/typescript/test/sdk.test.ts
           pytest tests -v
           pytest apps/tasktracker/tests -v

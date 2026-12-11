@@ -12,6 +12,11 @@ use uuid::Uuid;
 
 use crate::models::UserRecord;
 
+/// Redis Pub/Sub channel for cross-node L1 user profile cache invalidation.
+pub const CHANNEL_CACHE_INVALIDATE: &str = "authnz:cache:invalidate";
+/// Redis Pub/Sub channel for zero-downtime cross-node Ed25519 signing key hot-reload.
+pub const CHANNEL_KEYS_ROTATED: &str = "authnz:keys:rotated";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionPayload {
     pub user_id: String,
@@ -35,6 +40,7 @@ struct InMemoryEphemeral {
 /// Distributed Redis + L1 moka + automatic in-memory fallback store matching `contract/compat.md`.
 pub struct EphemeralStore {
     redis: Option<ConnectionManager>,
+    redis_url: Option<String>,
     mem: RwLock<InMemoryEphemeral>,
     l1_users: Cache<Uuid, UserRecord>,
     l1_idents: Cache<String, Uuid>,
@@ -110,6 +116,7 @@ impl EphemeralStore {
 
         Ok(Self {
             redis: conn,
+            redis_url: redis_url.map(String::from),
             mem: RwLock::new(InMemoryEphemeral::default()),
             l1_users,
             l1_idents,
@@ -122,6 +129,14 @@ impl EphemeralStore {
 
     pub fn is_redis_connected(&self) -> bool {
         self.redis.is_some()
+    }
+
+    pub fn redis_url(&self) -> Option<&str> {
+        self.redis_url.as_deref()
+    }
+
+    pub fn node_id(&self) -> &str {
+        &self.node_id
     }
 
     pub async fn ping_redis(&self) -> Option<std::result::Result<(), String>> {
@@ -595,10 +610,55 @@ impl EphemeralStore {
                     "_origin_node_id": self.node_id,
                 });
                 let _: redis::RedisResult<()> = mgr
-                    .publish("authnz:cache:invalidate", envelope.to_string())
+                    .publish(CHANNEL_CACHE_INVALIDATE, envelope.to_string())
                     .await;
             }
         }
+    }
+
+    /// Broadcast a signing-key rotation notification to all cluster nodes over Redis Pub/Sub.
+    pub async fn publish_keys_rotated(&self, active_kid: &str) -> bool {
+        let Some(mut mgr) = self.redis.clone() else {
+            return false;
+        };
+        let envelope = serde_json::json!({
+            "active_kid": active_kid,
+            "rotated_at": Utc::now().to_rfc3339(),
+            "_origin_node_id": self.node_id,
+        });
+        let res: redis::RedisResult<i64> = mgr
+            .publish(CHANNEL_KEYS_ROTATED, envelope.to_string())
+            .await;
+        res.is_ok()
+    }
+
+    /// Apply a remote `authnz:cache:invalidate` Pub/Sub payload to this node's L1 cache.
+    pub async fn apply_remote_user_invalidation(&self, payload: &str) -> bool {
+        let Ok(val) = serde_json::from_str::<Value>(payload) else {
+            return false;
+        };
+        if val.get("_origin_node_id").and_then(Value::as_str) == Some(self.node_id.as_str()) {
+            return false;
+        }
+        let mut evicted = false;
+        if let Some(uid_str) = val.get("user_id").and_then(Value::as_str) {
+            if let Ok(uid) = Uuid::parse_str(uid_str) {
+                if let Some(u) = self.l1_users.get(&uid).await {
+                    self.l1_idents.invalidate(&u.username.to_lowercase()).await;
+                    self.l1_idents.invalidate(&u.email.to_lowercase()).await;
+                }
+                self.l1_users.invalidate(&uid).await;
+                evicted = true;
+            }
+        }
+        if let Some(ident) = val.get("identifier").and_then(Value::as_str) {
+            let clean = ident.trim().to_lowercase();
+            if !clean.is_empty() {
+                self.l1_idents.invalidate(&clean).await;
+                evicted = true;
+            }
+        }
+        evicted
     }
 }
 
@@ -659,4 +719,51 @@ fn parse_cached_user_json(raw: &str) -> std::result::Result<UserRecord, String> 
             .cloned()
             .unwrap_or_else(|| serde_json::json!({})),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn remote_user_invalidation_deduplicates_self_origin() {
+        let store = EphemeralStore::new(None, false, true, 60, 60, 60)
+            .await
+            .unwrap();
+        let uid = Uuid::new_v4();
+        let user = UserRecord {
+            id: uid,
+            username: "cache_user".into(),
+            email: "cache_user@example.com".into(),
+            hashed_password: "hash".into(),
+            is_active: true,
+            created_at: Utc::now(),
+            roles: vec!["user".into()],
+            metadata: serde_json::json!({}),
+        };
+        store.cache_user(&user).await;
+        assert!(store.get_cached_user(uid).await.is_some());
+
+        // Same-origin message is ignored
+        let self_msg = serde_json::json!({
+            "user_id": uid.to_string(),
+            "_origin_node_id": store.node_id(),
+        })
+        .to_string();
+        assert!(!store.apply_remote_user_invalidation(&self_msg).await);
+        assert!(store.get_cached_user(uid).await.is_some());
+
+        // Remote-origin message evicts both user and identifier caches
+        let remote_msg = serde_json::json!({
+            "user_id": uid.to_string(),
+            "_origin_node_id": "sibling-node-99",
+        })
+        .to_string();
+        assert!(store.apply_remote_user_invalidation(&remote_msg).await);
+        assert!(store.get_cached_user(uid).await.is_none());
+        assert!(store
+            .get_cached_user_by_identifier("cache_user@example.com")
+            .await
+            .is_none());
+    }
 }

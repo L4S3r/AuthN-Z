@@ -27,10 +27,15 @@ Enable Ed25519 asymmetric signing on the Auth N&Z server (`JWT_USE_ED25519=true`
 - `GET /.well-known/openid-configuration`
 - `GET /.well-known/jwks.json`
 
-Rotate signing keys with zero downtime (retired keys stay published in JWKS during the active access-token grace window):
+Rotate signing keys with zero downtime — running `authnz serve` nodes hot-reload `signing_keys` immediately via Redis Pub/Sub (`authnz:keys:rotated`) and periodic fallback sync (`SIGNING_KEYS_REFRESH_INTERVAL_SECONDS`), keeping retired keys in JWKS across the full `SIGNING_KEY_GRACE_SECONDS` window (covering both access and refresh token lifetimes):
 
 ```bash
+# Via CLI (persists key, retires prior active keys, and broadcasts Redis Pub/Sub reload)
 authnz keys rotate
+
+# Or via superadmin HTTP API (also inspect via GET /admin/keys)
+curl -X POST http://authnz:8000/admin/keys/rotate \
+  -H "Authorization: Bearer <superadmin_token>"
 ```
 
 For existing HS256 deployments migrating to EdDSA, set `JWT_LEGACY_HS256_ACCEPT_UNTIL` (RFC 3339 timestamp or Unix seconds) so in-flight v1 tokens continue verifying until refresh tokens naturally rotate.

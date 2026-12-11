@@ -9,6 +9,7 @@ Phase 4 language-agnostic interop contract tests:
 """
 
 import json
+import os
 import shutil
 import subprocess
 import uuid
@@ -212,3 +213,80 @@ async def test_introspect_forward_auth_and_authz_api(contract_client):
     docs = await contract_client.get("/docs")
     assert docs.status_code == 200
     assert "SwaggerUIBundle" in docs.text
+
+
+async def test_admin_signing_key_endpoints_and_live_rotation(contract_client):
+    access_token, _, user_id, email = await _register_and_login(contract_client)
+
+    # Regular users must receive 403 Forbidden on admin signing-key routes
+    r_list_denied = await contract_client.get(
+        "/admin/keys", headers={"Authorization": f"Bearer {access_token}"}
+    )
+    assert r_list_denied.status_code == 403
+    r_rot_denied = await contract_client.post(
+        "/admin/keys/rotate", headers={"Authorization": f"Bearer {access_token}"}
+    )
+    assert r_rot_denied.status_code == 403
+
+    # Full zero-downtime live rotation test when superadmin credentials are provided (e.g. CI)
+    admin_email = os.getenv("AUTHNZ_SUPERADMIN_EMAIL", "").strip()
+    admin_password = os.getenv("AUTHNZ_SUPERADMIN_PASSWORD", "").strip()
+    if not admin_email or not admin_password:
+        return
+
+    admin_login = await contract_client.post(
+        "/auth/login",
+        json={"identifier": admin_email, "password": admin_password},
+    )
+    assert admin_login.status_code == 200, admin_login.text
+    admin_token = admin_login.json()["access_token"]
+
+    old_kid = pyjwt.get_unverified_header(access_token).get("kid")
+    keys_before = await contract_client.get(
+        "/admin/keys", headers={"Authorization": f"Bearer {admin_token}"}
+    )
+    assert keys_before.status_code == 200, keys_before.text
+    assert keys_before.json()["active_kid"] == old_kid
+
+    rotated_kid = f"ed25519-http-{uuid.uuid4().hex[:8]}"
+    rot = await contract_client.post(
+        "/admin/keys/rotate",
+        headers={"Authorization": f"Bearer {admin_token}"},
+        json={"kid": rotated_kid},
+    )
+    assert rot.status_code == 200, rot.text
+    rot_body = rot.json()
+    assert rot_body["status"] == "ROTATED"
+    assert rot_body["active_kid"] == rotated_kid
+    assert rot_body["retired_previous_keys"] >= 1
+
+    # JWKS immediately serves BOTH the new active key and the retired grace-window key
+    jwks = (await contract_client.get("/.well-known/jwks.json")).json()["keys"]
+    kids = {k["kid"] for k in jwks}
+    assert rotated_kid in kids
+    if old_kid:
+        assert old_kid in kids
+
+    # Pre-rotation token remains valid (zero-downtime grace window)
+    me_before = await contract_client.get(
+        "/auth/me", headers={"Authorization": f"Bearer {access_token}"}
+    )
+    assert me_before.status_code == 200, me_before.text
+    assert me_before.json()["user_id"] == user_id
+
+    # Fresh login immediately mints tokens signed by the newly rotated key
+    fresh_login = await contract_client.post(
+        "/auth/login",
+        json={"identifier": email, "password": "InteropPassword!2026"},
+    )
+    assert fresh_login.status_code == 200, fresh_login.text
+    fresh_token = fresh_login.json()["access_token"]
+    assert pyjwt.get_unverified_header(fresh_token)["kid"] == rotated_kid
+
+    new_jwk = next(k for k in jwks if k["kid"] == rotated_kid)
+    decoded = pyjwt.decode(
+        fresh_token,
+        OKPAlgorithm.from_jwk(json.dumps(new_jwk)),
+        algorithms=["EdDSA"],
+    )
+    assert decoded["sub"] == user_id

@@ -532,17 +532,22 @@ async fn accept_invite(
     let mut claims = Map::new();
     claims.insert("roles".into(), json!(user.roles));
     claims.insert("workspace_id".into(), json!(ws_id_str));
-    let at = state.jwt.create_access_token(
-        &uid_str,
-        Some(claims.clone()),
-        state.config.access_token_expire_minutes * 60,
-    )?;
-    let rt = state.jwt.create_refresh_token(
-        &uid_str,
-        Some(claims),
-        state.config.refresh_token_expire_days * 86400,
-        None,
-    )?;
+    let (at, rt) = {
+        let jwt = state.jwt.read().await;
+        (
+            jwt.create_access_token(
+                &uid_str,
+                Some(claims.clone()),
+                state.config.access_token_expire_minutes * 60,
+            )?,
+            jwt.create_refresh_token(
+                &uid_str,
+                Some(claims),
+                state.config.refresh_token_expire_days * 86400,
+                None,
+            )?,
+        )
+    };
     let sid = state
         .cache
         .create_session(
@@ -714,17 +719,22 @@ async fn switch_workspace(
     claims.insert("workspace_id".into(), json!(ws_id_str));
     claims.insert("workspace_role".into(), json!(workspace_role));
 
-    let at = state.jwt.create_access_token(
-        &uid_str,
-        Some(claims.clone()),
-        state.config.access_token_expire_minutes * 60,
-    )?;
-    let rt = state.jwt.create_refresh_token(
-        &uid_str,
-        Some(claims),
-        state.config.refresh_token_expire_days * 86400,
-        None,
-    )?;
+    let (at, rt) = {
+        let jwt = state.jwt.read().await;
+        (
+            jwt.create_access_token(
+                &uid_str,
+                Some(claims.clone()),
+                state.config.access_token_expire_minutes * 60,
+            )?,
+            jwt.create_refresh_token(
+                &uid_str,
+                Some(claims),
+                state.config.refresh_token_expire_days * 86400,
+                None,
+            )?,
+        )
+    };
     let sid = state
         .cache
         .create_session(

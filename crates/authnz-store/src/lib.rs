@@ -6,7 +6,7 @@ pub mod models;
 pub mod postgres;
 pub mod traits;
 
-pub use cache::EphemeralStore;
+pub use cache::{EphemeralStore, CHANNEL_CACHE_INVALIDATE, CHANNEL_KEYS_ROTATED};
 pub use memory::MemoryStore;
 pub use models::*;
 pub use postgres::{normalize_pg_url, PostgresStore};

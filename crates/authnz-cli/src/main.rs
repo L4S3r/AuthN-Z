@@ -9,6 +9,7 @@ use authnz_core::{
 };
 use authnz_server::{
     build_router,
+    cluster_sync::spawn_cluster_sync_worker,
     config::{AppConfig, StoreBackendConfig},
     webhooks::spawn_outbox_worker,
     AppState,
@@ -316,6 +317,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
             let state = AppState::from_config(config).await?;
             spawn_outbox_worker(state.clone());
+            spawn_cluster_sync_worker(state.clone());
             let app = build_router(state);
 
             let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -626,12 +628,26 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     })
                     .await?;
                 let retired = store.retire_other_signing_keys(&kp.kid).await?;
+                let cluster_notified = match EphemeralStore::new(
+                    config.redis_url.as_deref(),
+                    false,
+                    false,
+                    30,
+                    60,
+                    300,
+                )
+                .await
+                {
+                    Ok(cache) => cache.publish_keys_rotated(&kp.kid).await,
+                    Err(_) => false,
+                };
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "status": "ROTATED",
                         "active_kid": kp.kid,
                         "retired_previous_keys": retired,
+                        "cluster_notified": cluster_notified,
                         "public_jwk": jwk,
                     }))?
                 );

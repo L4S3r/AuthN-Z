@@ -554,17 +554,22 @@ async fn provision_and_issue(
     let uid_str = user.id.to_string();
     let mut claims = Map::new();
     claims.insert("roles".into(), json!(user.roles));
-    let at = state.jwt.create_access_token(
-        &uid_str,
-        Some(claims.clone()),
-        state.config.access_token_expire_minutes * 60,
-    )?;
-    let rt = state.jwt.create_refresh_token(
-        &uid_str,
-        Some(claims),
-        state.config.refresh_token_expire_days * 86400,
-        None,
-    )?;
+    let (at, rt) = {
+        let jwt = state.jwt.read().await;
+        (
+            jwt.create_access_token(
+                &uid_str,
+                Some(claims.clone()),
+                state.config.access_token_expire_minutes * 60,
+            )?,
+            jwt.create_refresh_token(
+                &uid_str,
+                Some(claims),
+                state.config.refresh_token_expire_days * 86400,
+                None,
+            )?,
+        )
+    };
     let sid = state
         .cache
         .create_session(&uid_str, json!({"roles": user.roles}), 3600)

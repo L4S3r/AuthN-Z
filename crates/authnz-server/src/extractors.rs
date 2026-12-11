@@ -37,7 +37,7 @@ impl AuthPrincipal {
             ));
         }
 
-        let claims = match state.jwt.decode_and_verify(&token) {
+        let claims = match state.jwt.read().await.decode_and_verify(&token) {
             Ok(c) => c,
             Err(e) => {
                 let reason = match &e {

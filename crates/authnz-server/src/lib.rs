@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod cluster_sync;
 pub mod config;
 pub mod cookies;
 pub mod email;
@@ -17,7 +18,8 @@ use authnz_core::{
     AuthNZError, Jwk, JwtService, MfaService, PasswordHasher, Result, RoutePolicySet,
 };
 use authnz_store::{
-    EphemeralStore, IdentityStore, MemoryStore, PostgresStore, SigningKeyRecord, UserRecord,
+    EphemeralStore, IdentityStore, MemoryStore, NewAuditEvent, PostgresStore, SigningKeyRecord,
+    UserRecord,
 };
 use axum::{middleware as axum_mw, Router};
 use chrono::{Duration, Utc};
@@ -69,12 +71,19 @@ impl OpaCircuitBreaker {
     }
 }
 
+pub struct KeyRotationOutcome {
+    pub active_kid: String,
+    pub retired_previous_keys: u64,
+    pub public_jwk: Jwk,
+    pub cluster_notified: bool,
+}
+
 pub struct AppState {
     pub config: AppConfig,
     pub store: Arc<dyn IdentityStore>,
     pub cache: Arc<EphemeralStore>,
     pub hasher: PasswordHasher,
-    pub jwt: JwtService,
+    pub jwt: RwLock<JwtService>,
     pub mfa: MfaService,
     pub policy_engine: RwLock<DeclarativePolicyEngine>,
     pub route_policies: RwLock<RoutePolicySet>,
@@ -110,7 +119,7 @@ impl AppState {
         );
 
         let hasher = PasswordHasher::new(config.password_hasher.clone())?;
-        let jwt = init_jwt_service(&config, store.as_ref()).await?;
+        let jwt = init_jwt_service(&config, store.as_ref(), true).await?;
 
         let engine = match std::fs::read_to_string(&config.policy_file_path) {
             Ok(raw) => DeclarativePolicyEngine::from_json_str(&raw)
@@ -135,7 +144,7 @@ impl AppState {
             store,
             cache,
             hasher,
-            jwt,
+            jwt: RwLock::new(jwt),
             mfa: MfaService::new(),
             policy_engine: RwLock::new(engine),
             route_policies: RwLock::new(route_policies),
@@ -283,25 +292,132 @@ impl AppState {
         self.cache.set_policy_decision(&key, decision).await;
         decision
     }
+
+    /// Hot-reload Ed25519 signing keys from the persistent store without restarting the server.
+    ///
+    /// Returns `Ok(true)` if the active key or published JWKS changed, `Ok(false)` if unchanged.
+    /// Transient database errors preserve the current in-memory `JwtService`.
+    pub async fn reload_signing_keys(&self) -> Result<bool> {
+        if !self.config.jwt_use_ed25519 {
+            return Ok(false);
+        }
+        let next_svc = init_jwt_service(&self.config, self.store.as_ref(), false).await?;
+        let new_active_kid = next_svc.active_kid().map(String::from);
+        let new_jwks = next_svc.jwks();
+
+        let mut guard = self.jwt.write().await;
+        let changed = guard.active_kid() != new_active_kid.as_deref() || guard.jwks() != new_jwks;
+        if changed {
+            tracing::info!(
+                old_kid = guard.active_kid().unwrap_or("none"),
+                new_kid = new_active_kid.as_deref().unwrap_or("none"),
+                jwks_key_count = new_jwks.keys.len(),
+                "Hot-reloaded Ed25519 signing keys"
+            );
+            *guard = next_svc;
+        }
+        Ok(changed)
+    }
+
+    /// Generate, encrypt, persist, and activate a new Ed25519 signing key with zero downtime.
+    ///
+    /// Retires previous active keys (keeping them in JWKS during `signing_key_grace_seconds`),
+    /// reloads this node's `JwtService` synchronously, and broadcasts `authnz:keys:rotated`
+    /// over Redis Pub/Sub so sibling nodes hot-reload immediately.
+    pub async fn rotate_signing_key(
+        self: &Arc<Self>,
+        kid: Option<String>,
+        actor_id: Option<String>,
+    ) -> Result<KeyRotationOutcome> {
+        if !self.config.jwt_use_ed25519 {
+            return Err(AuthNZError::BadRequest(
+                "Signing key rotation requires JWT_USE_ED25519=true.".into(),
+            ));
+        }
+
+        let kp = Ed25519KeyPair::generate(kid)?;
+        let encrypted = encrypt_secret(kp.pkcs8_pem(), &self.config.key_encryption_key)?;
+        let jwk = kp.to_jwk();
+        let public_jwk_val = serde_json::to_value(&jwk)
+            .map_err(|e| AuthNZError::Crypto(format!("JWK serialization failed: {e}")))?;
+
+        self.store
+            .insert_signing_key(SigningKeyRecord {
+                kid: kp.kid.clone(),
+                algorithm: "EdDSA".to_string(),
+                public_jwk: public_jwk_val,
+                encrypted_private_key: encrypted,
+                is_active: true,
+                created_at: Utc::now(),
+                retired_at: None,
+            })
+            .await?;
+        let retired = self.store.retire_other_signing_keys(&kp.kid).await?;
+
+        self.reload_signing_keys().await?;
+        let cluster_notified = self.cache.publish_keys_rotated(&kp.kid).await;
+
+        let _ = self
+            .store
+            .record_audit(NewAuditEvent {
+                workspace_id: None,
+                event_type: "SIGNING_KEY_ROTATED".into(),
+                severity: "WARNING".into(),
+                subject_id: actor_id,
+                action: Some("rotate_key".into()),
+                resource: Some("signing_keys".into()),
+                reason: Some("ZERO_DOWNTIME_KEY_ROTATION".into()),
+                ip_address: None,
+                user_agent: None,
+                metadata: json!({
+                    "active_kid": kp.kid,
+                    "retired_previous_keys": retired,
+                    "cluster_notified": cluster_notified,
+                }),
+            })
+            .await;
+
+        webhooks::emit_event(
+            self,
+            "signing_key.rotated",
+            json!({
+                "active_kid": kp.kid,
+                "retired_previous_keys": retired,
+                "cluster_notified": cluster_notified,
+            }),
+        )
+        .await;
+
+        Ok(KeyRotationOutcome {
+            active_kid: kp.kid,
+            retired_previous_keys: retired,
+            public_jwk: jwk,
+            cluster_notified,
+        })
+    }
 }
 
-async fn init_jwt_service(config: &AppConfig, store: &dyn IdentityStore) -> Result<JwtService> {
+async fn init_jwt_service(
+    config: &AppConfig,
+    store: &dyn IdentityStore,
+    allow_bootstrap: bool,
+) -> Result<JwtService> {
     if !config.jwt_use_ed25519 {
         return Ok(JwtService::hs256(config.jwt_secret_key.clone())
             .with_legacy_hs256_accept_until(config.jwt_legacy_hs256_accept_until));
     }
 
-    let existing = store.list_signing_keys().await.unwrap_or_default();
+    let existing = store.list_signing_keys().await?;
     let active_rec = existing.iter().find(|k| k.is_active);
 
     let primary = if let Some(rec) = active_rec {
         let pem = decrypt_secret(&rec.encrypted_private_key, &config.key_encryption_key)?;
         Ed25519KeyPair::from_pkcs8_pem(&rec.kid, &pem)?
-    } else {
+    } else if allow_bootstrap {
         let kp = Ed25519KeyPair::generate(None)?;
         let enc = encrypt_secret(kp.pkcs8_pem(), &config.key_encryption_key)?;
         let jwk_val = serde_json::to_value(kp.to_jwk()).unwrap_or_else(|_| json!({}));
-        let _ = store
+        store
             .insert_signing_key(SigningKeyRecord {
                 kid: kp.kid.clone(),
                 algorithm: "EdDSA".to_string(),
@@ -311,16 +427,21 @@ async fn init_jwt_service(config: &AppConfig, store: &dyn IdentityStore) -> Resu
                 created_at: Utc::now(),
                 retired_at: None,
             })
-            .await;
+            .await?;
         kp
+    } else {
+        return Err(AuthNZError::Crypto(
+            "No active Ed25519 signing key found in store during hot-reload.".into(),
+        ));
     };
 
     let primary_kid = primary.kid.clone();
     let mut svc = JwtService::ed25519(primary, Some(config.jwt_secret_key.clone()))
         .with_legacy_hs256_accept_until(config.jwt_legacy_hs256_accept_until);
 
-    // Keep recently-retired signing keys published for at least one access token lifetime (min 60m)
-    let grace_cutoff = Utc::now() - Duration::minutes(config.access_token_expire_minutes.max(60));
+    // Keep recently-retired signing keys published across the full configured grace window
+    // (default covers both access and refresh token lifetimes so key rotations never log users out).
+    let grace_cutoff = Utc::now() - Duration::seconds(config.signing_key_grace_seconds.max(60));
     for rec in existing {
         if rec.kid == primary_kid {
             continue;
@@ -358,4 +479,152 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(axum_mw::from_fn(request_id_middleware))
         .layer(cors)
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use authnz_core::{crypto_box::encrypt_secret, token::Ed25519KeyPair};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    fn test_ed25519_config(grace_seconds: i64) -> AppConfig {
+        let mut cfg = AppConfig::from_env();
+        cfg.environment = "testing".to_string();
+        cfg.store_backend = StoreBackendConfig::Memory;
+        cfg.redis_url = None;
+        cfg.require_redis = false;
+        cfg.jwt_use_ed25519 = true;
+        cfg.key_encryption_key = "test_hot_reload_key_encryption_secret_32b".to_string();
+        cfg.signing_key_grace_seconds = grace_seconds;
+        cfg.signing_keys_refresh_interval_seconds = 0;
+        cfg
+    }
+
+    fn jwt_header_kid(token: &str) -> Option<String> {
+        let seg = token.split('.').next()?;
+        let raw = URL_SAFE_NO_PAD.decode(seg).ok()?;
+        let hdr: Value = serde_json::from_slice(&raw).ok()?;
+        hdr.get("kid").and_then(Value::as_str).map(String::from)
+    }
+
+    #[tokio::test]
+    async fn signing_keys_live_hot_reload_preserves_inflight_tokens() {
+        let state = AppState::from_config(test_ed25519_config(3600))
+            .await
+            .expect("state init");
+
+        let (initial_kid, access_before, refresh_before) = {
+            let jwt = state.jwt.read().await;
+            let kid = jwt.active_kid().expect("active kid").to_string();
+            let at = jwt
+                .create_access_token("user-1", None, 900)
+                .expect("access token");
+            let rt = jwt
+                .create_refresh_token("user-1", None, 86_400, None)
+                .expect("refresh token");
+            (kid, at, rt)
+        };
+        assert_eq!(
+            jwt_header_kid(&access_before).as_deref(),
+            Some(initial_kid.as_str())
+        );
+
+        // Rotate via AppState (same path as POST /admin/keys/rotate)
+        let outcome = state
+            .rotate_signing_key(
+                Some("ed25519-rot-1".to_string()),
+                Some("admin-1".to_string()),
+            )
+            .await
+            .expect("rotate signing key");
+        assert_eq!(outcome.active_kid, "ed25519-rot-1");
+        assert_eq!(outcome.retired_previous_keys, 1);
+
+        // JWKS immediately exposes BOTH active and retired grace keys; old tokens still verify
+        {
+            let jwt = state.jwt.read().await;
+            assert_eq!(jwt.active_kid(), Some("ed25519-rot-1"));
+            let kids: Vec<String> = jwt.jwks().keys.into_iter().map(|k| k.kid).collect();
+            assert!(kids.contains(&"ed25519-rot-1".to_string()));
+            assert!(kids.contains(&initial_kid));
+
+            assert_eq!(jwt.decode_and_verify(&access_before).unwrap().sub, "user-1");
+            assert_eq!(
+                jwt.decode_and_verify(&refresh_before).unwrap().sub,
+                "user-1"
+            );
+
+            let access_after = jwt
+                .create_access_token("user-1", None, 900)
+                .expect("post-rotation token");
+            assert_eq!(
+                jwt_header_kid(&access_after).as_deref(),
+                Some("ed25519-rot-1")
+            );
+            assert_eq!(jwt.decode_and_verify(&access_after).unwrap().sub, "user-1");
+        }
+
+        // Simulate an external `authnz keys rotate` persisting a new key directly to the store
+        let cli_kp = Ed25519KeyPair::generate(Some("ed25519-cli-2".to_string())).unwrap();
+        let enc = encrypt_secret(cli_kp.pkcs8_pem(), &state.config.key_encryption_key).unwrap();
+        state
+            .store
+            .insert_signing_key(SigningKeyRecord {
+                kid: cli_kp.kid.clone(),
+                algorithm: "EdDSA".to_string(),
+                public_jwk: serde_json::to_value(cli_kp.to_jwk()).unwrap(),
+                encrypted_private_key: enc,
+                is_active: true,
+                created_at: Utc::now(),
+                retired_at: None,
+            })
+            .await
+            .unwrap();
+        state
+            .store
+            .retire_other_signing_keys(&cli_kp.kid)
+            .await
+            .unwrap();
+
+        assert!(state.reload_signing_keys().await.unwrap());
+        assert_eq!(state.jwt.read().await.active_kid(), Some("ed25519-cli-2"));
+        // Second reload without changes is a clean no-op
+        assert!(!state.reload_signing_keys().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn signing_keys_grace_expiry_prunes_old_retired_keys() {
+        let state = AppState::from_config(test_ed25519_config(3600))
+            .await
+            .expect("state init");
+
+        let expired_kp = Ed25519KeyPair::generate(Some("ed25519-expired".to_string())).unwrap();
+        let enc = encrypt_secret(expired_kp.pkcs8_pem(), &state.config.key_encryption_key).unwrap();
+        state
+            .store
+            .insert_signing_key(SigningKeyRecord {
+                kid: expired_kp.kid.clone(),
+                algorithm: "EdDSA".to_string(),
+                public_jwk: serde_json::to_value(expired_kp.to_jwk()).unwrap(),
+                encrypted_private_key: enc,
+                is_active: false,
+                created_at: Utc::now() - Duration::hours(4),
+                retired_at: Some(Utc::now() - Duration::hours(3)),
+            })
+            .await
+            .unwrap();
+
+        let _ = state.reload_signing_keys().await.unwrap();
+        let kids: Vec<String> = state
+            .jwt
+            .read()
+            .await
+            .jwks()
+            .keys
+            .into_iter()
+            .map(|k| k.kid)
+            .collect();
+        assert!(!kids.contains(&"ed25519-expired".to_string()));
+        assert_eq!(kids.len(), 1);
+    }
 }

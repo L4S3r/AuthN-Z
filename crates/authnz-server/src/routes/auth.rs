@@ -437,17 +437,22 @@ async fn login(
 
     let mut claims = Map::new();
     claims.insert("roles".into(), json!(user.roles));
-    let access_token = state.jwt.create_access_token(
-        &uid_str,
-        Some(claims.clone()),
-        state.config.access_token_expire_minutes * 60,
-    )?;
-    let refresh_token = state.jwt.create_refresh_token(
-        &uid_str,
-        Some(claims),
-        state.config.refresh_token_expire_days * 86400,
-        None,
-    )?;
+    let (access_token, refresh_token) = {
+        let jwt = state.jwt.read().await;
+        (
+            jwt.create_access_token(
+                &uid_str,
+                Some(claims.clone()),
+                state.config.access_token_expire_minutes * 60,
+            )?,
+            jwt.create_refresh_token(
+                &uid_str,
+                Some(claims),
+                state.config.refresh_token_expire_days * 86400,
+                None,
+            )?,
+        )
+    };
     let session_id = state
         .cache
         .create_session(&uid_str, json!({"roles": user.roles}), 3600)
@@ -538,7 +543,7 @@ async fn refresh_tokens(
         })?;
 
     let clean = raw_token.trim().trim_matches('"').trim_matches('\'');
-    let claims = match state.jwt.decode_and_verify(clean) {
+    let claims = match state.jwt.read().await.decode_and_verify(clean) {
         Ok(c) => c,
         Err(e) => {
             let mut resp =
@@ -635,17 +640,22 @@ async fn refresh_tokens(
 
     let mut new_claims = Map::new();
     new_claims.insert("roles".into(), json!(user.roles));
-    let new_access = state.jwt.create_access_token(
-        &claims.sub,
-        Some(new_claims.clone()),
-        state.config.access_token_expire_minutes * 60,
-    )?;
-    let new_refresh = state.jwt.create_refresh_token(
-        &claims.sub,
-        Some(new_claims),
-        state.config.refresh_token_expire_days * 86400,
-        claims.family_id.clone(),
-    )?;
+    let (new_access, new_refresh) = {
+        let jwt = state.jwt.read().await;
+        (
+            jwt.create_access_token(
+                &claims.sub,
+                Some(new_claims.clone()),
+                state.config.access_token_expire_minutes * 60,
+            )?,
+            jwt.create_refresh_token(
+                &claims.sub,
+                Some(new_claims),
+                state.config.refresh_token_expire_days * 86400,
+                claims.family_id.clone(),
+            )?,
+        )
+    };
 
     let mut resp = (
         StatusCode::OK,

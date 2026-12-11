@@ -14,6 +14,8 @@ pub struct AppConfig {
     pub jwt_use_ed25519: bool,
     pub jwt_legacy_hs256_accept_until: Option<i64>,
     pub key_encryption_key: String,
+    pub signing_keys_refresh_interval_seconds: u64,
+    pub signing_key_grace_seconds: i64,
     pub access_token_expire_minutes: i64,
     pub refresh_token_expire_days: i64,
     pub password_hasher: PasswordHasherConfig,
@@ -186,6 +188,16 @@ impl AppConfig {
             })
             .unwrap_or_default();
 
+        let access_token_expire_minutes: i64 = env_parse("ACCESS_TOKEN_EXPIRE_MINUTES", 15);
+        let refresh_token_expire_days: i64 = env_parse("REFRESH_TOKEN_EXPIRE_DAYS", 7);
+        let default_key_grace_seconds = (access_token_expire_minutes * 60)
+            .max(refresh_token_expire_days * 86400)
+            .max(3600);
+        let signing_key_grace_seconds =
+            env_parse("SIGNING_KEY_GRACE_SECONDS", default_key_grace_seconds);
+        let signing_keys_refresh_interval_seconds =
+            env_parse("SIGNING_KEYS_REFRESH_INTERVAL_SECONDS", 60);
+
         Self {
             environment,
             host,
@@ -195,8 +207,10 @@ impl AppConfig {
             jwt_use_ed25519,
             jwt_legacy_hs256_accept_until,
             key_encryption_key,
-            access_token_expire_minutes: env_parse("ACCESS_TOKEN_EXPIRE_MINUTES", 15),
-            refresh_token_expire_days: env_parse("REFRESH_TOKEN_EXPIRE_DAYS", 7),
+            signing_keys_refresh_interval_seconds,
+            signing_key_grace_seconds,
+            access_token_expire_minutes,
+            refresh_token_expire_days,
             password_hasher,
             webauthn_enabled: env_bool("WEBAUTHN_ENABLED", true),
             webauthn_rp_id: env_str("WEBAUTHN_RP_ID", &default_rp_id),
