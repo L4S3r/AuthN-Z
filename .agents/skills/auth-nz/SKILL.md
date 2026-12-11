@@ -53,7 +53,7 @@ description: >-
 | :--- | :--- | :--- |
 | `crates/authnz-core/` | Pure, zero-`unsafe` IAM cryptography & policy engine | `PasswordHasher`, `JwtService`, `MfaService`, `DeclarativePolicyEngine`, `RoutePolicySet`, `crypto_box`, `webhook`, `webauthn_compat` |
 | `crates/authnz-store/` | Persistence, migrations & multi-tier caching | `PostgresStore`, `MemoryStore`, `EphemeralStore` (Moka L1 + Redis L2/PubSub), `migrations/0001_baseline.sql`, `migrations/0002_v2_language_agnostic.sql` |
-| `crates/authnz-server/` | Embeddable Axum HTTP gateway & workers | `AppState`, `build_router()`, `EmailDispatcher`, `webhooks::spawn_outbox_worker()` |
+| `crates/authnz-server/` | Embeddable Axum HTTP gateway, embedded `regorus` Rego v1 engine, live `utoipa` OpenAPI 3.1, & zero-CDN Admin Console (`/admin/ui`) | `AppState`, `build_router()`, `EmbeddedRegoEngine`, `build_openapi_spec()`, `EmailDispatcher`, `webhooks::spawn_outbox_worker()` |
 | `crates/authnz-cli/` | Single operator & server CLI binary (`authnz`) | `serve`, `migrate`, `users`, `workspaces`, `policies`, `audit`, `health`, `db`, `seed-admin`, `promote-admin`, `keys generate\|rotate`, `clients`, `webhooks` |
 | `auth_nz/` | Lean Python v2.0 PyPI package (`l4s3r-authnz`) | `JWKSVerifier`, `AuthNZClient`, `require_auth`, `require_role`, `require_permission`, `Base`, `AuthNZUserMixin`, `register_exception_handlers`, `auth_nz.core` (PyO3) |
 | `sdks/client/` | Zero-dependency Browser / React 18–19 / Vue 3 client SDK | `createAuthNZClient`, `AuthNZBrowserClient`, `AuthNZApiError`, `@l4s3r/authnz-client/react`, `@l4s3r/authnz-client/vue`, `@l4s3r/authnz-client/webauthn` |

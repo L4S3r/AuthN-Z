@@ -178,6 +178,21 @@ impl DeclarativePolicyEngine {
         c_level >= r_level
     }
 
+    /// Expand all permissions granted by a list of role names (sorted & deduplicated).
+    pub fn permissions_for_roles<S: AsRef<str>>(&self, caller_roles: &[S]) -> Vec<String> {
+        let mut out: HashSet<String> = HashSet::new();
+        for role in caller_roles {
+            if let Some(perms) = self.role_permissions.get(&role.as_ref().to_lowercase()) {
+                for perm in perms {
+                    out.insert(perm.clone());
+                }
+            }
+        }
+        let mut list: Vec<String> = out.into_iter().collect();
+        list.sort();
+        list
+    }
+
     /// Evaluate if any caller role grants `required_permission` (supporting `*` and `<domain>:*`).
     pub fn has_permission<S: AsRef<str>>(
         &self,

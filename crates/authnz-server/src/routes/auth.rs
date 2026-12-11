@@ -1,10 +1,10 @@
 use authnz_core::{device::hash_token_sha256, AuthNZError, TokenType};
 use authnz_store::{CreateUserInput, NewAuditEvent, UpdateUserInput, UserRecord};
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -30,7 +30,11 @@ const DUMMY_BCRYPT_HASH: &str = "$2b$12$e8YkZ7G4t9I1mPqLwK9ZCe8YkZ7G4t9I1mPqLwK9
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/auth/register", post(register))
-        .route("/admin/users", post(admin_create_user))
+        .route(
+            "/admin/users",
+            get(admin_list_users).post(admin_create_user),
+        )
+        .route("/admin/users/{user_id}", patch(admin_update_user))
         .route("/auth/login", post(login))
         .route("/auth/refresh", post(refresh_tokens))
         .route("/auth/logout", post(logout))
@@ -68,6 +72,22 @@ fn default_department() -> String {
 }
 fn default_clearance() -> i64 {
     1
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AdminListUsersQuery {
+    #[serde(default)]
+    is_active: Option<bool>,
+    #[serde(default)]
+    role: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AdminUpdateUserRequest {
+    #[serde(default)]
+    is_active: Option<bool>,
+    #[serde(default)]
+    roles: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -300,6 +320,143 @@ async fn admin_create_user(
         })),
     )
         .into_response())
+}
+
+async fn admin_list_users(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    Query(q): Query<AdminListUsersQuery>,
+) -> Result<Json<Value>, ApiError> {
+    if !state.has_global_role(&principal.user, "admin").await {
+        return Err(ApiError::forbidden(
+            "Access denied: Admin or Superadmin role required to list users.",
+        ));
+    }
+    let role_filter = q.role.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let users = state.store.list_users(q.is_active, role_filter).await?;
+    let items: Vec<Value> = users
+        .iter()
+        .map(|u| {
+            let mut obj = u.to_public_json();
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("is_active".into(), json!(u.is_active));
+            }
+            obj
+        })
+        .collect();
+    Ok(Json(json!({
+        "status": "SUCCESS",
+        "count": items.len(),
+        "users": items,
+    })))
+}
+
+async fn admin_update_user(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    Path(user_id): Path<String>,
+    headers: HeaderMap,
+    ValidatedJson(req): ValidatedJson<AdminUpdateUserRequest>,
+) -> Result<Json<Value>, ApiError> {
+    if !state.has_global_role(&principal.user, "superadmin").await {
+        return Err(ApiError::forbidden(
+            "Access denied: Superadmin role required to update user status or roles.",
+        ));
+    }
+    let target_id = Uuid::parse_str(user_id.trim())
+        .map_err(|_| ApiError::bad_request("Invalid user_id UUID."))?;
+    let target = state
+        .store
+        .get_user_by_id(target_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found."))?;
+
+    if target.id == principal.user.id {
+        if req.is_active == Some(false) {
+            return Err(ApiError::bad_request(
+                "Superadmin cannot deactivate their own account.",
+            ));
+        }
+        if let Some(ref roles) = req.roles {
+            if !roles.iter().any(|r| r.eq_ignore_ascii_case("superadmin")) {
+                return Err(ApiError::bad_request(
+                    "Superadmin cannot remove the superadmin role from their own account.",
+                ));
+            }
+        }
+    }
+
+    let cleaned_roles = req.roles.map(|roles| {
+        roles
+            .into_iter()
+            .map(|r| r.trim().to_lowercase())
+            .filter(|r| !r.is_empty())
+            .collect::<Vec<_>>()
+    });
+    if let Some(ref roles) = cleaned_roles {
+        if roles.is_empty() {
+            return Err(ApiError::bad_request(
+                "roles must contain at least one role.",
+            ));
+        }
+    }
+
+    state
+        .store
+        .update_user(
+            target.id,
+            UpdateUserInput {
+                is_active: req.is_active,
+                roles: cleaned_roles.clone(),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    state.cache.invalidate_user_cache(target.id, true).await;
+    if req.is_active == Some(false) {
+        state
+            .cache
+            .delete_all_user_sessions(&target.id.to_string())
+            .await;
+    }
+
+    let updated = state
+        .store
+        .get_user_by_id(target.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found after update."))?;
+
+    let client_ip = client_ip_from_headers(&headers);
+    let _ = state
+        .store
+        .record_audit(NewAuditEvent {
+            workspace_id: None,
+            event_type: "ADMIN_USER_UPDATED".to_string(),
+            severity: "WARNING".to_string(),
+            subject_id: Some(principal.user.id.to_string()),
+            action: Some("admin_update_user".to_string()),
+            resource: Some(format!("admin/users/{}", target.id)),
+            reason: None,
+            ip_address: Some(client_ip),
+            user_agent: None,
+            metadata: json!({
+                "target_user_id": target.id.to_string(),
+                "is_active": updated.is_active,
+                "roles": updated.roles,
+            }),
+        })
+        .await;
+
+    let mut public_user = updated.to_public_json();
+    if let Some(map) = public_user.as_object_mut() {
+        map.insert("is_active".into(), json!(updated.is_active));
+    }
+
+    Ok(Json(json!({
+        "status": "SUCCESS",
+        "user": public_user,
+    })))
 }
 
 async fn login(

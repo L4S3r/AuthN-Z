@@ -1,3 +1,4 @@
+pub mod admin_ui;
 pub mod audit;
 pub mod auth;
 pub mod device_trust;

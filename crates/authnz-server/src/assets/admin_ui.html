@@ -1,0 +1,770 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Auth N&amp;Z — Admin Console</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #1e293b;
+      --border: #263248;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-hover: #0ea5e9;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --radius: 10px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: var(--sans); background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    button {
+      font: inherit; cursor: pointer; border-radius: 7px; border: 1px solid var(--border);
+      padding: 7px 13px; background: var(--surface-2); color: var(--text); font-weight: 600;
+      transition: background .15s, border-color .15s;
+    }
+    button:hover { background: #273549; border-color: #3b4f6e; }
+    button.primary { background: var(--accent); color: #082f49; border-color: var(--accent); }
+    button.primary:hover { background: var(--accent-hover); }
+    button.danger { background: rgba(239, 68, 68, .15); color: #fca5a5; border-color: rgba(239, 68, 68, .4); }
+    button.danger:hover { background: rgba(239, 68, 68, .28); }
+    button.sm { padding: 4px 9px; font-size: 12px; }
+    input, select, textarea {
+      width: 100%; font: inherit; color: var(--text); background: #0f172a;
+      border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px;
+    }
+    textarea { font-family: var(--mono); font-size: 12.5px; resize: vertical; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; font-weight: 600; }
+    .hidden { display: none !important; }
+    .mono { font-family: var(--mono); font-size: 12.5px; }
+    .muted { color: var(--muted); }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      background: var(--surface-2); border: 1px solid var(--border);
+    }
+    .badge.ok { background: rgba(34, 197, 94, .15); color: #86efac; border-color: rgba(34, 197, 94, .35); }
+    .badge.warn { background: rgba(245, 158, 11, .15); color: #fcd34d; border-color: rgba(245, 158, 11, .35); }
+    .badge.danger { background: rgba(239, 68, 68, .15); color: #fca5a5; border-color: rgba(239, 68, 68, .35); }
+    .badge.info { background: rgba(56, 189, 248, .15); color: #7dd3fc; border-color: rgba(56, 189, 248, .35); }
+
+    /* Auth screen */
+    #login-screen {
+      min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;
+    }
+    .login-card {
+      width: 100%; max-width: 400px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 14px; padding: 28px; box-shadow: 0 20px 50px rgba(0, 0, 0, .45);
+    }
+    .login-card h1 { margin: 0 0 6px; font-size: 20px; }
+    .field { margin-bottom: 14px; }
+    .alert {
+      padding: 10px 12px; border-radius: 8px; margin-bottom: 14px; font-size: 13px;
+      border: 1px solid var(--border); background: var(--surface-2);
+    }
+    .alert.err { border-color: rgba(239, 68, 68, .5); background: rgba(239, 68, 68, .12); color: #fecaca; }
+    .alert.ok { border-color: rgba(34, 197, 94, .45); background: rgba(34, 197, 94, .12); color: #bbf7d0; }
+
+    /* Shell layout */
+    #app-shell { display: grid; grid-template-columns: 230px 1fr; min-height: 100vh; }
+    aside {
+      background: var(--surface); border-right: 1px solid var(--border);
+      padding: 18px 14px; display: flex; flex-direction: column; gap: 6px;
+    }
+    .brand { font-weight: 800; font-size: 16px; padding: 6px 10px 14px; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
+    .brand span { color: var(--accent); }
+    .nav-btn {
+      width: 100%; text-align: left; background: transparent; border: 1px solid transparent;
+      color: var(--muted); padding: 9px 11px; border-radius: 8px; font-weight: 600;
+    }
+    .nav-btn:hover { color: var(--text); background: var(--surface-2); }
+    .nav-btn.active { color: #7dd3fc; background: rgba(56, 189, 248, .12); border-color: rgba(56, 189, 248, .3); }
+    .aside-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+    main { padding: 24px 28px; max-width: 1260px; width: 100%; }
+    .top-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; gap: 12px; flex-wrap: wrap; }
+    .top-row h2 { margin: 0; font-size: 20px; }
+    .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin-bottom: 18px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 16px 18px; margin-bottom: 16px;
+    }
+    .card h3 { margin: 0 0 12px; font-size: 15px; }
+    .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+    .kpi-val { font-size: 22px; font-weight: 800; margin-top: 4px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+    .form-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
+    pre.code-out {
+      background: #060b16; border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; overflow: auto; max-height: 300px; font-family: var(--mono); font-size: 12px; margin: 10px 0 0;
+    }
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; z-index: 99; padding: 10px 16px;
+      border-radius: 8px; background: #0f172a; border: 1px solid var(--accent); color: var(--text);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, .45); max-width: 440px;
+    }
+    @media (max-width: 820px) {
+      #app-shell { grid-template-columns: 1fr; }
+      aside { flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--border); }
+      .brand, .aside-foot { width: 100%; }
+      .nav-btn { width: auto; }
+    }
+  </style>
+</head>
+<body>
+
+<section id="login-screen">
+  <div class="login-card">
+    <h1>Auth N&amp;Z Admin Console</h1>
+    <p class="muted" style="margin-top:0">Sign in with a <strong>superadmin</strong> account.</p>
+    <div id="login-err" class="alert err hidden"></div>
+    <form id="login-form">
+      <div class="field">
+        <label for="login-ident">Email or Username</label>
+        <input id="login-ident" autocomplete="username" required placeholder="admin@example.com" />
+      </div>
+      <div class="field">
+        <label for="login-pass">Password</label>
+        <input id="login-pass" type="password" autocomplete="current-password" required />
+      </div>
+      <button class="primary" type="submit" style="width:100%">Sign In</button>
+    </form>
+    <form id="mfa-form" class="hidden">
+      <div class="alert">Two-factor authentication code required.</div>
+      <div class="field">
+        <label for="mfa-code">6-Digit TOTP or Backup Code</label>
+        <input id="mfa-code" autocomplete="one-time-code" required placeholder="123456" />
+      </div>
+      <button class="primary" type="submit" style="width:100%">Verify &amp; Continue</button>
+    </form>
+    <p class="muted" style="margin-top:16px;font-size:12px">
+      API Docs: <a href="/docs">/docs</a> &middot; <a href="/openapi.json">/openapi.json</a>
+    </p>
+  </div>
+</section>
+
+<div id="app-shell" class="hidden">
+  <aside>
+    <div class="brand">Auth <span>N&amp;Z</span> Console</div>
+    <button class="nav-btn active" data-tab="overview">Overview</button>
+    <button class="nav-btn" data-tab="users">Users</button>
+    <button class="nav-btn" data-tab="keys">Signing Keys (JWKS)</button>
+    <button class="nav-btn" data-tab="sso">Enterprise SSO</button>
+    <button class="nav-btn" data-tab="clients">Service Clients (M2M)</button>
+    <button class="nav-btn" data-tab="webhooks">Webhooks</button>
+    <button class="nav-btn" data-tab="policies">Policies &amp; Rego</button>
+    <button class="nav-btn" data-tab="audit">Audit Logs</button>
+    <div class="aside-foot">
+      <div id="whoami" class="mono" style="margin-bottom:8px;word-break:break-all"></div>
+      <button id="logout-btn" class="danger sm" style="width:100%">Sign Out</button>
+    </div>
+  </aside>
+
+  <main>
+    <div id="secret-banner" class="alert ok hidden"></div>
+
+    <!-- OVERVIEW -->
+    <section id="tab-overview">
+      <div class="top-row">
+        <h2>Gateway Overview</h2>
+        <button class="sm" onclick="loadOverview()">Refresh</button>
+      </div>
+      <div class="grid" id="overview-kpis"></div>
+      <div class="card">
+        <h3>Discovery &amp; Documentation Endpoints</h3>
+        <div style="display:flex;gap:14px;flex-wrap:wrap">
+          <a href="/docs" target="_blank" rel="noopener">Swagger UI (/docs)</a>
+          <a href="/openapi.json" target="_blank" rel="noopener">Live OpenAPI 3.1 (/openapi.json)</a>
+          <a href="/.well-known/openid-configuration" target="_blank" rel="noopener">OIDC Discovery</a>
+          <a href="/.well-known/jwks.json" target="_blank" rel="noopener">Public JWKS</a>
+          <a href="/metrics" target="_blank" rel="noopener">Prometheus Metrics</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- USERS -->
+    <section id="tab-users" class="hidden">
+      <div class="top-row">
+        <h2>Users</h2>
+        <button class="sm" onclick="loadUsers()">Refresh</button>
+      </div>
+      <div class="card">
+        <h3>Provision User</h3>
+        <form id="create-user-form" class="form-grid">
+          <div><label>Username</label><input name="username" required /></div>
+          <div><label>Email</label><input name="email" type="email" required /></div>
+          <div><label>Password</label><input name="password" type="password" required minlength="8" /></div>
+          <div><label>Roles (comma-separated)</label><input name="roles" value="viewer" /></div>
+          <div style="align-self:end"><button class="primary" type="submit">Create User</button></div>
+        </form>
+      </div>
+      <div class="card">
+        <h3>Registered Users</h3>
+        <div style="overflow:auto"><table><thead><tr><th>Username / Email</th><th>Roles</th><th>Verified</th><th>Status</th><th>Actions</th></tr></thead><tbody id="users-tbody"></tbody></table></div>
+      </div>
+    </section>
+
+    <!-- SIGNING KEYS -->
+    <section id="tab-keys" class="hidden">
+      <div class="top-row">
+        <h2>Ed25519 Signing Keys (JWKS)</h2>
+        <div style="display:flex;gap:8px">
+          <button class="sm" onclick="loadKeys()">Refresh</button>
+          <button class="primary sm" onclick="rotateKey()">Rotate Signing Key</button>
+        </div>
+      </div>
+      <div class="card">
+        <div style="overflow:auto"><table><thead><tr><th>Key ID (kid)</th><th>Algorithm</th><th>Status</th><th>Created</th><th>Retired</th></tr></thead><tbody id="keys-tbody"></tbody></table></div>
+      </div>
+    </section>
+
+    <!-- ENTERPRISE SSO -->
+    <section id="tab-sso" class="hidden">
+      <div class="top-row">
+        <h2>Enterprise SSO Providers (OIDC &amp; SAML 2.0)</h2>
+        <button class="sm" onclick="loadSso()">Refresh</button>
+      </div>
+      <div class="card">
+        <h3>Add Dynamic OIDC or SAML 2.0 Provider</h3>
+        <form id="create-sso-form">
+          <div class="form-grid" style="margin-bottom:12px">
+            <div><label>Slug</label><input name="slug" required placeholder="okta-acme" /></div>
+            <div><label>Display Name</label><input name="display_name" required placeholder="Acme Okta" /></div>
+            <div>
+              <label>Protocol</label>
+              <select name="protocol" id="sso-protocol-select">
+                <option value="oidc">OIDC (Auto-Discovery)</option>
+                <option value="saml">SAML 2.0 SP</option>
+              </select>
+            </div>
+            <div><label>Email Domains (comma-separated)</label><input name="email_domains" placeholder="acme.com, acme.io" /></div>
+          </div>
+          <div id="sso-oidc-fields" class="form-grid" style="margin-bottom:12px">
+            <div><label>Issuer URL</label><input name="issuer_url" placeholder="https://acme.okta.com/oauth2/default" /></div>
+            <div><label>Client ID</label><input name="client_id" /></div>
+            <div><label>Client Secret</label><input name="client_secret" type="password" /></div>
+          </div>
+          <div id="sso-saml-fields" class="hidden" style="margin-bottom:12px">
+            <div class="form-grid" style="margin-bottom:10px">
+              <div><label>IdP Entity ID</label><input name="idp_entity_id" placeholder="https://idp.acme.com" /></div>
+              <div><label>IdP SSO Redirect URL</label><input name="idp_sso_url" placeholder="https://idp.acme.com/sso/saml" /></div>
+            </div>
+            <div><label>IdP X.509 Certificate (PEM)</label><textarea name="idp_certificate_pem" rows="4" placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"></textarea></div>
+          </div>
+          <button class="primary" type="submit">Register SSO Provider</button>
+        </form>
+      </div>
+      <div class="card">
+        <h3>Configured Providers</h3>
+        <div style="overflow:auto"><table><thead><tr><th>Slug</th><th>Protocol</th><th>Domains</th><th>Status</th><th>Actions</th></tr></thead><tbody id="sso-tbody"></tbody></table></div>
+      </div>
+    </section>
+
+    <!-- SERVICE CLIENTS -->
+    <section id="tab-clients" class="hidden">
+      <div class="top-row">
+        <h2>Service Clients (OAuth 2.1 M2M &amp; Introspect)</h2>
+        <button class="sm" onclick="loadClients()">Refresh</button>
+      </div>
+      <div class="card">
+        <h3>Provision Service Client</h3>
+        <form id="create-client-form" class="form-grid">
+          <div><label>Client Name</label><input name="name" required placeholder="billing-worker" /></div>
+          <div><label>Scopes (comma-separated)</label><input name="scopes" value="introspect,authz:check" /></div>
+          <div style="align-self:end"><button class="primary" type="submit">Create Client</button></div>
+        </form>
+      </div>
+      <div class="card">
+        <div style="overflow:auto"><table><thead><tr><th>Client ID</th><th>Name</th><th>Scopes</th><th>Status</th><th>Actions</th></tr></thead><tbody id="clients-tbody"></tbody></table></div>
+      </div>
+    </section>
+
+    <!-- WEBHOOKS -->
+    <section id="tab-webhooks" class="hidden">
+      <div class="top-row">
+        <h2>Standard Webhooks</h2>
+        <button class="sm" onclick="loadWebhooks()">Refresh</button>
+      </div>
+      <div class="card">
+        <h3>Add Webhook Endpoint</h3>
+        <form id="create-webhook-form" class="form-grid">
+          <div><label>Target URL</label><input name="url" type="url" required placeholder="https://api.example.com/webhooks/authnz" /></div>
+          <div><label>Events (comma-separated)</label><input name="events" value="user.created,user.login,security.token_theft" /></div>
+          <div style="align-self:end"><button class="primary" type="submit">Add Webhook</button></div>
+        </form>
+      </div>
+      <div class="card">
+        <div style="overflow:auto"><table><thead><tr><th>URL</th><th>Events</th><th>Mode</th><th>Timeout</th></tr></thead><tbody id="webhooks-tbody"></tbody></table></div>
+      </div>
+    </section>
+
+    <!-- POLICIES & REGO -->
+    <section id="tab-policies" class="hidden">
+      <div class="top-row">
+        <h2>Policy Engine &amp; Embedded Rego (regorus)</h2>
+        <div style="display:flex;gap:8px">
+          <button class="sm" onclick="loadPolicies()">Refresh</button>
+          <button class="primary sm" onclick="reloadPolicies()">Hot Reload Policies</button>
+        </div>
+      </div>
+      <div class="grid" id="policy-kpis"></div>
+      <div class="card">
+        <h3>Interactive Policy &amp; Rego Simulator</h3>
+        <form id="sim-form">
+          <div class="form-grid" style="margin-bottom:10px">
+            <div><label>Action</label><input name="action" value="read" required /></div>
+            <div><label>Resource Type</label><input name="resource_type" value="documents" required /></div>
+            <div><label>Resource ID</label><input name="resource_id" value="doc-1" /></div>
+            <div><label>Subject Roles (comma-separated)</label><input name="roles" value="viewer" /></div>
+          </div>
+          <div class="form-grid" style="margin-bottom:10px">
+            <div><label>Subject JSON Attributes (optional)</label><textarea name="subject_extra" rows="3">{"department":"Security","clearance":3}</textarea></div>
+            <div><label>Resource Attributes JSON</label><textarea name="resource_attrs" rows="3">{"required_clearance":2,"department":"Security"}</textarea></div>
+          </div>
+          <div class="field">
+            <label>Optional Ad-Hoc Rego v1 Override (Sandbox — does not modify live policy)</label>
+            <textarea name="rego_override" rows="4" placeholder="Leave blank to evaluate live policies, or paste Rego v1 (package authnz / import rego.v1)"></textarea>
+          </div>
+          <button class="primary" type="submit">Run Simulation</button>
+        </form>
+        <pre id="sim-out" class="code-out hidden"></pre>
+      </div>
+    </section>
+
+    <!-- AUDIT LOGS -->
+    <section id="tab-audit" class="hidden">
+      <div class="top-row">
+        <h2>Audit Logs</h2>
+        <div style="display:flex;gap:8px;align-items:center">
+          <select id="audit-sev" style="width:150px" onchange="loadAudit()">
+            <option value="">All Severities</option>
+            <option value="INFO">INFO</option>
+            <option value="WARNING">WARNING</option>
+            <option value="CRITICAL">CRITICAL</option>
+          </select>
+          <button class="sm" onclick="loadAudit()">Refresh</button>
+        </div>
+      </div>
+      <div class="card">
+        <div style="overflow:auto"><table><thead><tr><th>Timestamp</th><th>Severity</th><th>Event</th><th>Subject</th><th>Resource / IP</th></tr></thead><tbody id="audit-tbody"></tbody></table></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+(() => {
+  let accessToken = null;
+  let pendingMfa = null;
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  function toast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.add("hidden"), 3800);
+  }
+
+  function showSecretBanner(title, secret) {
+    const el = $("secret-banner");
+    el.innerHTML = "<strong>" + esc(title) + "</strong> (copy now — shown once): <code class='mono'>" + esc(secret) + "</code> " +
+      "<button class='sm' style='margin-left:10px' onclick='this.parentElement.classList.add(\"hidden\")'>Dismiss</button>";
+    el.classList.remove("hidden");
+  }
+
+  async function api(path, opts = {}) {
+    const headers = { "Accept": "application/json", ...(opts.headers || {}) };
+    if (accessToken) headers["Authorization"] = "Bearer " + accessToken;
+    if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+    const resp = await fetch(path, {
+      method: opts.method || "GET",
+      credentials: "include",
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const text = await resp.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch {}
+    if (!resp.ok) {
+      throw new Error(data.detail || data.title || ("HTTP " + resp.status));
+    }
+    return data;
+  }
+
+  async function bootSession() {
+    try {
+      const me = await api("/auth/me");
+      const roles = (me.roles || me.user?.roles || []).map((r) => String(r).toLowerCase());
+      if (!roles.includes("superadmin")) {
+        throw new Error("Superadmin role is required to access the Admin Console.");
+      }
+      $("whoami").textContent = (me.email || me.username || "superadmin") + " (" + roles.join(", ") + ")";
+      $("login-screen").classList.add("hidden");
+      $("app-shell").classList.remove("hidden");
+      await loadOverview();
+    } catch (e) {
+      $("app-shell").classList.add("hidden");
+      $("login-screen").classList.remove("hidden");
+    }
+  }
+
+  $("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("login-err").classList.add("hidden");
+    try {
+      const res = await api("/auth/login", {
+        method: "POST",
+        body: { identifier: $("login-ident").value.trim(), password: $("login-pass").value },
+      });
+      if (res.status === "MFA_REQUIRED") {
+        pendingMfa = { user_id: res.user_id, challenge_id: res.challenge_id };
+        $("login-form").classList.add("hidden");
+        $("mfa-form").classList.remove("hidden");
+        return;
+      }
+      accessToken = res.access_token || null;
+      await bootSession();
+    } catch (err) {
+      $("login-err").textContent = err.message;
+      $("login-err").classList.remove("hidden");
+    }
+  });
+
+  $("mfa-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("login-err").classList.add("hidden");
+    try {
+      const res = await api("/auth/mfa/complete", {
+        method: "POST",
+        body: { ...pendingMfa, code: $("mfa-code").value.trim(), remember_device: false },
+      });
+      accessToken = res.access_token || null;
+      pendingMfa = null;
+      $("mfa-form").classList.add("hidden");
+      $("login-form").classList.remove("hidden");
+      await bootSession();
+    } catch (err) {
+      $("login-err").textContent = err.message;
+      $("login-err").classList.remove("hidden");
+    }
+  });
+
+  $("logout-btn").addEventListener("click", async () => {
+    try { await api("/auth/logout", { method: "POST", body: {} }); } catch {}
+    accessToken = null;
+    $("app-shell").classList.add("hidden");
+    $("login-screen").classList.remove("hidden");
+  });
+
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const tab = btn.dataset.tab;
+      document.querySelectorAll("main > section").forEach((s) => s.classList.add("hidden"));
+      $("tab-" + tab).classList.remove("hidden");
+      const loaders = {
+        overview: loadOverview, users: loadUsers, keys: loadKeys, sso: loadSso,
+        clients: loadClients, webhooks: loadWebhooks, policies: loadPolicies, audit: loadAudit,
+      };
+      if (loaders[tab]) loaders[tab]();
+    });
+  });
+
+  $("sso-protocol-select").addEventListener("change", (e) => {
+    const isSaml = e.target.value === "saml";
+    $("sso-oidc-fields").classList.toggle("hidden", isSaml);
+    $("sso-saml-fields").classList.toggle("hidden", !isSaml);
+  });
+
+  window.loadOverview = async function() {
+    try {
+      const [health, ready, keys, pol] = await Promise.all([
+        api("/health"),
+        api("/health/ready").catch(() => ({ status: "DEGRADED", database: {}, redis: {} })),
+        api("/admin/keys").catch(() => ({ active_kid: "HS256" })),
+        api("/admin/policies").catch(() => ({ rego_engine: {} })),
+      ]);
+      const rego = pol.rego_engine || {};
+      $("overview-kpis").innerHTML = [
+        { k: "Version / Env", v: esc(health.version) + " / " + esc(health.environment) },
+        { k: "Database", v: esc(ready.database?.status || "OK") + (ready.database?.latency_ms != null ? " (" + ready.database.latency_ms + "ms)" : "") },
+        { k: "Redis L2", v: esc(ready.redis?.status || "DISABLED") },
+        { k: "Active Signing Key", v: "<span class='mono'>" + esc(keys.active_kid || "HS256") + "</span>" },
+        { k: "Embedded Rego (regorus)", v: rego.loaded ? "<span class='badge ok'>LOADED</span> <span class='mono'>" + esc(rego.policy_hash) + "</span>" : "<span class='badge warn'>JSON FALLBACK</span>" },
+      ].map((c) => "<div class='card' style='margin:0'><div class='kpi-label'>" + c.k + "</div><div class='kpi-val' style='font-size:15px'>" + c.v + "</div></div>").join("");
+    } catch (e) { toast("Overview error: " + e.message); }
+  };
+
+  window.loadUsers = async function() {
+    try {
+      const data = await api("/admin/users");
+      $("users-tbody").innerHTML = (data.users || []).map((u) => {
+        const active = u.is_active !== false;
+        return "<tr>" +
+          "<td><strong>" + esc(u.username) + "</strong><div class='muted mono'>" + esc(u.email) + "</div></td>" +
+          "<td>" + (u.roles || []).map((r) => "<span class='badge info'>" + esc(r) + "</span> ").join("") + "</td>" +
+          "<td>" + (u.email_verified ? "<span class='badge ok'>Yes</span>" : "<span class='badge warn'>No</span>") + "</td>" +
+          "<td>" + (active ? "<span class='badge ok'>Active</span>" : "<span class='badge danger'>Disabled</span>") + "</td>" +
+          "<td><button class='sm' onclick='toggleUser(\"" + esc(u.id) + "\"," + (!active) + ")'>" + (active ? "Disable" : "Enable") + "</button></td>" +
+        "</tr>";
+      }).join("") || "<tr><td colspan='5' class='muted'>No users found.</td></tr>";
+    } catch (e) { toast("Users error: " + e.message); }
+  };
+
+  window.toggleUser = async function(uid, nextActive) {
+    try {
+      await api("/admin/users/" + encodeURIComponent(uid), { method: "PATCH", body: { is_active: nextActive } });
+      toast("User updated.");
+      loadUsers();
+    } catch (e) { toast(e.message); }
+  };
+
+  $("create-user-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    try {
+      await api("/admin/users", {
+        method: "POST",
+        body: {
+          username: f.get("username"),
+          email: f.get("email"),
+          password: f.get("password"),
+          roles: String(f.get("roles") || "viewer").split(",").map((s) => s.trim()).filter(Boolean),
+        },
+      });
+      e.target.reset();
+      toast("User created.");
+      loadUsers();
+    } catch (err) { toast(err.message); }
+  });
+
+  window.loadKeys = async function() {
+    try {
+      const data = await api("/admin/keys");
+      $("keys-tbody").innerHTML = (data.keys || []).map((k) =>
+        "<tr><td class='mono'>" + esc(k.kid) + "</td><td>" + esc(k.algorithm) + "</td>" +
+        "<td>" + (k.is_active ? "<span class='badge ok'>ACTIVE</span>" : "<span class='badge warn'>GRACE</span>") + "</td>" +
+        "<td class='mono muted'>" + esc(k.created_at) + "</td><td class='mono muted'>" + esc(k.retired_at || "-") + "</td></tr>"
+      ).join("") || "<tr><td colspan='5' class='muted'>No asymmetric signing keys stored (HS256 mode).</td></tr>";
+    } catch (e) { toast("Keys error: " + e.message); }
+  };
+
+  window.rotateKey = async function() {
+    if (!confirm("Generate & activate a new Ed25519 signing key? Existing tokens remain valid during the grace window.")) return;
+    try {
+      const res = await api("/admin/keys/rotate", { method: "POST", body: {} });
+      toast("Rotated active key to " + res.active_kid + " (cluster_notified=" + res.cluster_notified + ")");
+      loadKeys();
+    } catch (e) { toast(e.message); }
+  };
+
+  window.loadSso = async function() {
+    try {
+      const data = await api("/admin/sso/providers");
+      $("sso-tbody").innerHTML = (data.providers || []).map((p) => {
+        const metaLink = p.protocol === "saml"
+          ? " <a class='mono' href='/auth/saml/" + encodeURIComponent(p.slug) + "/metadata' target='_blank' rel='noopener'>SP XML</a>"
+          : "";
+        return "<tr><td class='mono'><strong>" + esc(p.slug) + "</strong><div class='muted'>" + esc(p.display_name) + "</div></td>" +
+          "<td><span class='badge info'>" + esc(p.protocol).toUpperCase() + "</span>" + metaLink + "</td>" +
+          "<td class='mono'>" + esc((p.email_domains || []).join(", ") || "-") + "</td>" +
+          "<td>" + (p.is_active ? "<span class='badge ok'>Active</span>" : "<span class='badge warn'>Paused</span>") + "</td>" +
+          "<td><button class='sm' onclick='toggleSso(\"" + esc(p.slug) + "\"," + (!p.is_active) + ")'>" + (p.is_active ? "Pause" : "Enable") + "</button> " +
+          "<button class='danger sm' onclick='deleteSso(\"" + esc(p.slug) + "\")'>Delete</button></td></tr>";
+      }).join("") || "<tr><td colspan='5' class='muted'>No dynamic SSO providers configured.</td></tr>";
+    } catch (e) { toast("SSO error: " + e.message); }
+  };
+
+  $("create-sso-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    const protocol = String(f.get("protocol"));
+    const body = {
+      slug: String(f.get("slug")).trim(),
+      display_name: String(f.get("display_name")).trim(),
+      protocol,
+      email_domains: String(f.get("email_domains") || "").split(",").map((s) => s.trim()).filter(Boolean),
+    };
+    if (protocol === "oidc") {
+      body.issuer_url = String(f.get("issuer_url") || "").trim() || null;
+      body.client_id = String(f.get("client_id") || "").trim() || null;
+      body.client_secret = String(f.get("client_secret") || "").trim() || null;
+    } else {
+      body.idp_entity_id = String(f.get("idp_entity_id") || "").trim() || null;
+      body.idp_sso_url = String(f.get("idp_sso_url") || "").trim() || null;
+      body.idp_certificate_pem = String(f.get("idp_certificate_pem") || "").trim() || null;
+    }
+    try {
+      await api("/admin/sso/providers", { method: "POST", body });
+      e.target.reset();
+      $("sso-oidc-fields").classList.remove("hidden");
+      $("sso-saml-fields").classList.add("hidden");
+      toast("SSO provider registered.");
+      loadSso();
+    } catch (err) { toast(err.message); }
+  });
+
+  window.toggleSso = async function(slug, isActive) {
+    try {
+      await api("/admin/sso/providers/" + encodeURIComponent(slug), { method: "PATCH", body: { is_active: isActive } });
+      toast("SSO provider updated.");
+      loadSso();
+    } catch (e) { toast(e.message); }
+  };
+
+  window.deleteSso = async function(slug) {
+    if (!confirm("Delete SSO provider '" + slug + "'?")) return;
+    try {
+      await api("/admin/sso/providers/" + encodeURIComponent(slug), { method: "DELETE" });
+      toast("Deleted SSO provider " + slug);
+      loadSso();
+    } catch (e) { toast(e.message); }
+  };
+
+  window.loadClients = async function() {
+    try {
+      const data = await api("/admin/service-clients");
+      $("clients-tbody").innerHTML = (data.clients || []).map((c) =>
+        "<tr><td class='mono'>" + esc(c.client_id) + "</td><td>" + esc(c.name) + "</td>" +
+        "<td class='mono'>" + esc((c.scopes || []).join(", ")) + "</td>" +
+        "<td>" + (c.is_active ? "<span class='badge ok'>Active</span>" : "<span class='badge danger'>Revoked</span>") + "</td>" +
+        "<td><button class='danger sm' onclick='deleteClient(\"" + esc(c.client_id) + "\")'>Revoke</button></td></tr>"
+      ).join("") || "<tr><td colspan='5' class='muted'>No service clients configured.</td></tr>";
+    } catch (e) { toast("Clients error: " + e.message); }
+  };
+
+  $("create-client-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    try {
+      const res = await api("/admin/service-clients", {
+        method: "POST",
+        body: {
+          name: String(f.get("name")).trim(),
+          scopes: String(f.get("scopes") || "introspect").split(",").map((s) => s.trim()).filter(Boolean),
+        },
+      });
+      e.target.reset();
+      showSecretBanner("Service Client " + res.client_id + " Secret", res.client_secret);
+      loadClients();
+    } catch (err) { toast(err.message); }
+  });
+
+  window.deleteClient = async function(cid) {
+    if (!confirm("Revoke & delete service client '" + cid + "'? Active M2M tokens will immediately fail introspection.")) return;
+    try {
+      await api("/admin/service-clients/" + encodeURIComponent(cid), { method: "DELETE" });
+      toast("Revoked client " + cid);
+      loadClients();
+    } catch (e) { toast(e.message); }
+  };
+
+  window.loadWebhooks = async function() {
+    try {
+      const data = await api("/admin/webhooks");
+      $("webhooks-tbody").innerHTML = (data.webhooks || []).map((w) =>
+        "<tr><td class='mono'>" + esc(w.url) + "</td><td class='mono'>" + esc((w.events || []).join(", ")) + "</td>" +
+        "<td>" + (w.is_sync ? "<span class='badge warn'>SYNC</span>" : "<span class='badge info'>ASYNC</span>") + "</td>" +
+        "<td class='mono'>" + esc(w.timeout_ms) + "ms</td></tr>"
+      ).join("") || "<tr><td colspan='4' class='muted'>No active webhooks.</td></tr>";
+    } catch (e) { toast("Webhooks error: " + e.message); }
+  };
+
+  $("create-webhook-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    try {
+      const res = await api("/admin/webhooks", {
+        method: "POST",
+        body: {
+          url: String(f.get("url")).trim(),
+          events: String(f.get("events") || "*").split(",").map((s) => s.trim()).filter(Boolean),
+        },
+      });
+      e.target.reset();
+      showSecretBanner("Webhook Signing Secret", res.signing_secret);
+      loadWebhooks();
+    } catch (err) { toast(err.message); }
+  });
+
+  window.loadPolicies = async function() {
+    try {
+      const data = await api("/admin/policies");
+      const r = data.rego_engine || {};
+      const o = data.opa_integration || {};
+      $("policy-kpis").innerHTML = [
+        { k: "Declarative JSON Hash", v: "<span class='mono'>" + esc(data.policy_hash) + "</span> (" + esc(data.abac_rules_count) + " ABAC rules)" },
+        { k: "Embedded Rego (regorus)", v: r.loaded ? "<span class='badge ok'>LOADED</span> <span class='mono'>" + esc(r.policy_path) + " #" + esc(r.policy_hash) + "</span>" : "<span class='badge warn'>NOT LOADED</span> " + esc(r.load_error || "") },
+        { k: "Remote OPA Sidecar", v: o.enabled ? (o.circuit_breaker_open ? "<span class='badge danger'>BREAKER OPEN</span>" : "<span class='badge ok'>ENABLED</span>") : "<span class='badge'>DISABLED</span>" },
+      ].map((c) => "<div class='card' style='margin:0'><div class='kpi-label'>" + c.k + "</div><div class='kpi-val' style='font-size:14px'>" + c.v + "</div></div>").join("");
+    } catch (e) { toast("Policies error: " + e.message); }
+  };
+
+  window.reloadPolicies = async function() {
+    try {
+      const res = await api("/admin/policies/reload", { method: "POST", body: {} });
+      toast("Reloaded policies (JSON #" + res.policy_hash + ", Rego loaded=" + Boolean(res.rego_engine?.loaded) + ")");
+      loadPolicies();
+    } catch (e) { toast(e.message); }
+  };
+
+  $("sim-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const f = new FormData(e.target);
+    try {
+      const subExtra = JSON.parse(String(f.get("subject_extra") || "{}") || "{}");
+      const resAttrs = JSON.parse(String(f.get("resource_attrs") || "{}") || "{}");
+      const roles = String(f.get("roles") || "viewer").split(",").map((s) => s.trim()).filter(Boolean);
+      const regoOverride = String(f.get("rego_override") || "").trim();
+      const res = await api("/admin/policies/simulate", {
+        method: "POST",
+        body: {
+          subject: { id: "sim-user", email: "sim@example.com", roles, ...subExtra },
+          action: String(f.get("action")).trim(),
+          resource_type: String(f.get("resource_type")).trim(),
+          resource_id: String(f.get("resource_id") || "res-1").trim(),
+          resource_attributes: resAttrs,
+          rego_override: regoOverride || null,
+        },
+      });
+      const out = $("sim-out");
+      out.textContent = JSON.stringify(res, null, 2);
+      out.classList.remove("hidden");
+    } catch (err) { toast("Simulation error: " + err.message); }
+  });
+
+  window.loadAudit = async function() {
+    try {
+      const sev = $("audit-sev").value;
+      const qs = sev ? "?severity=" + encodeURIComponent(sev) + "&limit=50" : "?limit=50";
+      const data = await api("/audit/logs" + qs);
+      const logs = data.logs || data.events || [];
+      $("audit-tbody").innerHTML = logs.map((l) => {
+        const cls = l.severity === "CRITICAL" ? "danger" : l.severity === "WARNING" ? "warn" : "info";
+        return "<tr><td class='mono muted'>" + esc(l.created_at) + "</td>" +
+          "<td><span class='badge " + cls + "'>" + esc(l.severity) + "</span></td>" +
+          "<td class='mono'>" + esc(l.event_type) + "</td>" +
+          "<td class='mono muted'>" + esc(l.subject_id || "-") + "</td>" +
+          "<td class='mono muted'>" + esc((l.resource || "-") + (l.ip_address ? " @ " + l.ip_address : "")) + "</td></tr>";
+      }).join("") || "<tr><td colspan='5' class='muted'>No audit events recorded yet.</td></tr>";
+    } catch (e) { toast("Audit error: " + e.message); }
+  };
+
+  bootSession();
+})();
+</script>
+</body>
+</html>

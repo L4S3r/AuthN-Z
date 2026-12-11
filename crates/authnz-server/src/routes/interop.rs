@@ -57,6 +57,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/admin/keys", get(list_signing_keys))
         .route("/admin/keys/rotate", post(rotate_signing_key))
         .route("/openapi.json", get(openapi_json))
+        .route("/openapi.v1.json", get(openapi_v1_json))
         .route("/docs", get(swagger_docs))
 }
 
@@ -950,7 +951,12 @@ async fn rotate_signing_key(
         .into_response())
 }
 
-async fn openapi_json() -> Response {
+async fn openapi_json(State(state): State<Arc<AppState>>) -> Response {
+    let spec = crate::openapi::build_openapi_spec(&state.config.public_issuer_url);
+    (StatusCode::OK, Json(spec)).into_response()
+}
+
+async fn openapi_v1_json() -> Response {
     let parsed: Value = serde_json::from_str(EMBEDDED_OPENAPI_V1).unwrap_or_else(|_| json!({}));
     (StatusCode::OK, Json(parsed)).into_response()
 }
@@ -963,8 +969,25 @@ async fn swagger_docs() -> Html<&'static str> {
     <meta charset="utf-8" />
     <title>Auth N&amp;Z — API Documentation</title>
     <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
+    <style>
+      .authnz-bar {
+        display: flex; align-items: center; justify-content: space-between;
+        padding: 10px 20px; background: #0f172a; color: #e2e8f0;
+        font-family: system-ui, -apple-system, sans-serif; font-size: 14px;
+      }
+      .authnz-bar a { color: #38bdf8; text-decoration: none; font-weight: 600; margin-left: 16px; }
+    </style>
   </head>
   <body>
+    <div class="authnz-bar">
+      <strong>Auth N&amp;Z — Live OpenAPI 3.1 Documentation</strong>
+      <div>
+        <a href="/admin/ui">Admin Console</a>
+        <a href="/openapi.json">openapi.json</a>
+        <a href="/.well-known/openid-configuration">OIDC Discovery</a>
+        <a href="/.well-known/jwks.json">JWKS</a>
+      </div>
+    </div>
     <div id="swagger-ui"></div>
     <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
     <script>

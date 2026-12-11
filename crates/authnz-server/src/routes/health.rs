@@ -113,6 +113,8 @@ async fn comprehensive_health(State(state): State<Arc<AppState>>) -> Json<Value>
             "webauthn_passkeys": state.config.webauthn_enabled,
             "multi_tenancy": true,
             "redis_shared_sessions": state.cache.is_redis_connected(),
+            "embedded_rego": state.rego_engine.read().await.is_some(),
+            "admin_ui": state.config.admin_ui_enabled,
         }
     }))
 }

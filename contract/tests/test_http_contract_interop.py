@@ -624,3 +624,65 @@ async def test_oauth21_m2m_and_enterprise_sso_discovery(contract_client):
 
     sso_del = await contract_client.delete(f"/admin/sso/providers/{slug}", headers=admin_hdrs)
     assert sso_del.status_code == 200
+
+
+async def test_openapi_v2_embedded_rego_and_admin_console(contract_client: AsyncClient):
+    """
+    Validates Item 6 live against Rust server (and Postgres 16 + Redis 7 in CI):
+    - Live utoipa OpenAPI 3.1 spec on /openapi.json covering v2.1 routes
+    - Self-hosted zero-CDN Admin Console UI at GET /admin/ui with strict CSP/X-Frame-Options
+    - Embedded pure-Rust regorus Rego policy engine inspection, simulation & ad-hoc sandbox
+    - Superadmin GET /admin/users
+    """
+    # 1. Live OpenAPI 3.1 spec (public)
+    oa = await contract_client.get("/openapi.json")
+    assert oa.status_code == 200
+    spec = oa.json()
+    assert spec["openapi"] == "3.1.0"
+    for p in ("/oauth/token", "/auth/sso/discover", "/auth/saml/{slug}/acs", "/admin/keys/rotate", "/admin/ui"):
+        assert p in spec["paths"], f"Missing {p} in live /openapi.json"
+
+    # 2. Self-hosted zero-CDN Admin Console UI (public shell, CSP-hardened)
+    ui = await contract_client.get("/admin/ui")
+    assert ui.status_code == 200
+    assert ui.headers.get("x-frame-options") == "DENY"
+    assert "frame-ancestors 'none'" in (ui.headers.get("content-security-policy") or "")
+    assert "Auth N&amp;Z Admin Console" in ui.text
+
+    admin_email = os.getenv("AUTHNZ_SUPERADMIN_EMAIL", "").strip()
+    admin_password = os.getenv("AUTHNZ_SUPERADMIN_PASSWORD", "").strip()
+    if not admin_email or not admin_password:
+        return
+
+    admin_login = await contract_client.post(
+        "/auth/login", json={"identifier": admin_email, "password": admin_password}
+    )
+    assert admin_login.status_code == 200, admin_login.text
+    admin_hdrs = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+    # 3. Embedded regorus Rego inspection & simulation
+    pol = await contract_client.get("/admin/policies", headers=admin_hdrs)
+    assert pol.status_code == 200, pol.text
+    pjson = pol.json()
+    assert "rego_engine" in pjson
+    assert pjson["rego_engine"]["loaded"] is True
+
+    sim = await contract_client.post(
+        "/admin/policies/simulate",
+        headers=admin_hdrs,
+        json={
+            "subject": {"id": "ci-u1", "roles": [], "clearance": 4, "department": "Security"},
+            "action": "read",
+            "resource_type": "documents",
+            "resource_id": "doc-1",
+            "resource_attributes": {"required_clearance": 2, "department": "Security"},
+        },
+    )
+    assert sim.status_code == 200, sim.text
+    assert sim.json()["allowed"] is True
+    assert sim.json()["engine"] == "embedded_rego"
+
+    # 4. Superadmin GET /admin/users
+    ulist = await contract_client.get("/admin/users", headers=admin_hdrs)
+    assert ulist.status_code == 200, ulist.text
+    assert ulist.json()["count"] >= 1

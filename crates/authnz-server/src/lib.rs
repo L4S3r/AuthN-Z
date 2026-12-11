@@ -8,6 +8,8 @@ pub mod extractors;
 pub mod http_error;
 pub mod metrics;
 pub mod middleware;
+pub mod openapi;
+pub mod rego;
 pub mod routes;
 pub mod webhooks;
 
@@ -34,6 +36,7 @@ use crate::{
     email::EmailDispatcher,
     metrics::MetricsCollector,
     middleware::{build_cors_layer, metrics_middleware, request_id_middleware},
+    rego::{build_rego_input, EmbeddedRegoEngine, RegoStatus},
 };
 
 /// Lightweight atomic circuit breaker protecting remote OPA calls.
@@ -52,9 +55,13 @@ impl Default for OpaCircuitBreaker {
 }
 
 impl OpaCircuitBreaker {
-    fn is_open(&self) -> bool {
+    pub fn is_open(&self) -> bool {
         let open_until = self.open_until_unix.load(Ordering::Relaxed);
         open_until > 0 && Utc::now().timestamp() < open_until
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures.load(Ordering::Relaxed)
     }
 
     fn record_success(&self) {
@@ -86,6 +93,8 @@ pub struct AppState {
     pub jwt: RwLock<JwtService>,
     pub mfa: MfaService,
     pub policy_engine: RwLock<DeclarativePolicyEngine>,
+    pub rego_engine: RwLock<Option<EmbeddedRegoEngine>>,
+    pub rego_load_error: RwLock<Option<String>>,
     pub route_policies: RwLock<RoutePolicySet>,
     pub opa_breaker: OpaCircuitBreaker,
     pub metrics: Arc<MetricsCollector>,
@@ -127,6 +136,39 @@ impl AppState {
             Err(_) => DeclarativePolicyEngine::built_in_defaults(),
         };
 
+        let (rego_engine, rego_load_error) = if config.rego_enabled {
+            match EmbeddedRegoEngine::from_file(&config.rego_policy_path, &config.rego_query) {
+                Ok(re) => {
+                    tracing::info!(
+                        path = %config.rego_policy_path,
+                        query = %config.rego_query,
+                        hash = %re.policy_hash(),
+                        "Loaded embedded pure-Rust Rego policy engine (regorus)"
+                    );
+                    (Some(re), None)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if std::path::Path::new(&config.rego_policy_path).exists() {
+                        tracing::warn!(
+                            path = %config.rego_policy_path,
+                            error = %msg,
+                            "Embedded Rego policy failed to load; falling back to declarative JSON policy engine"
+                        );
+                        (None, Some(msg))
+                    } else {
+                        tracing::debug!(
+                            path = %config.rego_policy_path,
+                            "Rego policy file not found; using declarative JSON policy engine"
+                        );
+                        (None, None)
+                    }
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         let route_policies = match std::fs::read_to_string(&config.route_policy_file_path) {
             Ok(raw) => RoutePolicySet::parse(&raw),
             Err(_) => RoutePolicySet::default(),
@@ -147,6 +189,8 @@ impl AppState {
             jwt: RwLock::new(jwt),
             mfa: MfaService::new(),
             policy_engine: RwLock::new(engine),
+            rego_engine: RwLock::new(rego_engine),
+            rego_load_error: RwLock::new(rego_load_error),
             route_policies: RwLock::new(route_policies),
             opa_breaker: OpaCircuitBreaker::default(),
             metrics: Arc::new(MetricsCollector::new()),
@@ -218,6 +262,44 @@ impl AppState {
         false
     }
 
+    pub async fn rego_status(&self) -> RegoStatus {
+        let guard = self.rego_engine.read().await;
+        let err_guard = self.rego_load_error.read().await;
+        RegoStatus {
+            enabled: self.config.rego_enabled,
+            loaded: guard.is_some(),
+            policy_path: self.config.rego_policy_path.clone(),
+            query: self.config.rego_query.clone(),
+            policy_hash: guard.as_ref().map(|e| e.policy_hash().to_string()),
+            load_error: err_guard.clone(),
+        }
+    }
+
+    pub async fn reload_rego_policy(&self) -> RegoStatus {
+        if !self.config.rego_enabled {
+            *self.rego_engine.write().await = None;
+            *self.rego_load_error.write().await = None;
+            return self.rego_status().await;
+        }
+        match EmbeddedRegoEngine::from_file(&self.config.rego_policy_path, &self.config.rego_query)
+        {
+            Ok(re) => {
+                *self.rego_engine.write().await = Some(re);
+                *self.rego_load_error.write().await = None;
+            }
+            Err(e) => {
+                let err_msg = if std::path::Path::new(&self.config.rego_policy_path).exists() {
+                    Some(e.to_string())
+                } else {
+                    None
+                };
+                *self.rego_engine.write().await = None;
+                *self.rego_load_error.write().await = err_msg;
+            }
+        }
+        self.rego_status().await
+    }
+
     pub async fn evaluate_policy(
         &self,
         subject: &Value,
@@ -227,6 +309,30 @@ impl AppState {
         resource_attributes: &Value,
         context: &Value,
     ) -> bool {
+        self.evaluate_policy_detailed(
+            subject,
+            action,
+            resource_type,
+            resource_id,
+            resource_attributes,
+            context,
+            true,
+        )
+        .await
+        .0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evaluate_policy_detailed(
+        &self,
+        subject: &Value,
+        action: &str,
+        resource_type: &str,
+        resource_id: &str,
+        resource_attributes: &Value,
+        context: &Value,
+        use_cache: bool,
+    ) -> (bool, &'static str) {
         let sub_id = subject
             .get("id")
             .or_else(|| subject.get("user_id"))
@@ -240,11 +346,13 @@ impl AppState {
             scope,
         );
 
-        if let Some(cached) = self.cache.get_policy_decision(&key).await {
-            return cached;
+        if use_cache {
+            if let Some(cached) = self.cache.get_policy_decision(&key).await {
+                return (cached, "cache");
+            }
         }
 
-        // Optional remote OPA sidecar with circuit breaker
+        // 1. Optional remote OPA sidecar with circuit breaker
         if self.config.opa_enabled && !self.opa_breaker.is_open() {
             let opa_input = json!({
                 "input": {
@@ -273,8 +381,10 @@ impl AppState {
                     if let Ok(body) = resp.json::<Value>().await {
                         if let Some(allowed) = body.get("result").and_then(Value::as_bool) {
                             self.opa_breaker.record_success();
-                            self.cache.set_policy_decision(&key, allowed).await;
-                            return allowed;
+                            if use_cache {
+                                self.cache.set_policy_decision(&key, allowed).await;
+                            }
+                            return (allowed, "remote_opa");
                         }
                     }
                     self.opa_breaker.record_failure();
@@ -285,12 +395,43 @@ impl AppState {
             }
         }
 
+        // 2. Embedded pure-Rust regorus Rego v1 engine (zero external sidecar)
+        if self.config.rego_enabled {
+            let maybe_rego = self.rego_engine.read().await;
+            if let Some(ref rego) = *maybe_rego {
+                let declarative = self.policy_engine.read().await;
+                let rego_input = build_rego_input(
+                    &declarative,
+                    subject,
+                    action,
+                    resource_type,
+                    resource_id,
+                    resource_attributes,
+                    context,
+                );
+                match rego.evaluate(&rego_input) {
+                    Ok(allowed) => {
+                        if use_cache {
+                            self.cache.set_policy_decision(&key, allowed).await;
+                        }
+                        return (allowed, "embedded_rego");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Embedded Rego evaluation error; falling back to declarative JSON engine");
+                    }
+                }
+            }
+        }
+
+        // 3. Built-in declarative JSON RBAC/ABAC policy engine
         let decision = {
             let engine = self.policy_engine.read().await;
             engine.evaluate_access(subject, action, resource_type, resource_attributes)
         };
-        self.cache.set_policy_decision(&key, decision).await;
-        decision
+        if use_cache {
+            self.cache.set_policy_decision(&key, decision).await;
+        }
+        (decision, "declarative_json")
     }
 
     /// Hot-reload Ed25519 signing keys from the persistent store without restarting the server.
@@ -476,6 +617,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(routes::audit::router())
         .merge(routes::policy::router())
         .merge(routes::interop::router())
+        .merge(routes::admin_ui::router())
         .layer(axum_mw::from_fn_with_state(
             state.clone(),
             metrics_middleware,
@@ -1823,5 +1965,281 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replay.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn live_openapi_v2_spec_covers_all_v2_endpoints() {
+        let cfg = test_ed25519_config(3600);
+        let (_state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        let resp = client
+            .get(format!("{base}/openapi.json"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let spec: Value = resp.json().await.unwrap();
+        assert_eq!(spec["openapi"], json!("3.1.0"));
+        assert_eq!(spec["info"]["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert!(spec["components"]["securitySchemes"]["BearerAuth"].is_object());
+        assert!(spec["components"]["securitySchemes"]["CookieAuth"].is_object());
+        assert!(spec["components"]["securitySchemes"]["BasicAuth"].is_object());
+
+        let paths = spec["paths"].as_object().expect("openapi paths object");
+        for required in [
+            "/auth/login",
+            "/auth/magic-link/request",
+            "/auth/email-otp/verify",
+            "/auth/identities",
+            "/auth/webauthn/credentials/{credential_id}",
+            "/auth/sso/discover",
+            "/auth/saml/{slug}/acs",
+            "/oauth/token",
+            "/oauth/introspect",
+            "/authz/forward",
+            "/authz/check",
+            "/admin/users",
+            "/admin/users/{user_id}",
+            "/admin/keys/rotate",
+            "/admin/sso/providers",
+            "/admin/policies/simulate",
+            "/admin/ui",
+        ] {
+            assert!(
+                paths.contains_key(required),
+                "Missing expected v2 path in live OpenAPI 3.1 spec: {required}"
+            );
+        }
+
+        // Legacy v1 frozen spec remains available on /openapi.v1.json
+        let v1 = client
+            .get(format!("{base}/openapi.v1.json"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(v1.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn embedded_rego_policy_evaluation_reload_and_ad_hoc_simulation() {
+        let mut cfg = test_ed25519_config(3600);
+        cfg.rego_enabled = true;
+        // Resolve repo root policies/authnz.rego relative to CARGO_MANIFEST_DIR
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+        cfg.rego_policy_path = repo_root
+            .join("policies")
+            .join("authnz.rego")
+            .to_string_lossy()
+            .to_string();
+        cfg.policy_file_path = repo_root
+            .join("policies")
+            .join("rules.json")
+            .to_string_lossy()
+            .to_string();
+
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+        let admin_tok = seed_superadmin_and_token(&state).await;
+
+        // 1. Inspect policies reports embedded regorus loaded
+        let inspect: Value = client
+            .get(format!("{base}/admin/policies"))
+            .bearer_auth(&admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inspect["rego_engine"]["enabled"], json!(true));
+        assert_eq!(inspect["rego_engine"]["loaded"], json!(true));
+        assert!(inspect["rego_engine"]["policy_hash"].as_str().is_some());
+
+        // 2. Simulate ABAC clearance rule evaluated via embedded_rego
+        let sim_ok: Value = client
+            .post(format!("{base}/admin/policies/simulate"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({
+                "subject": {
+                    "id": "u-sec",
+                    "roles": [],
+                    "clearance": 4,
+                    "department": "Security"
+                },
+                "action": "read",
+                "resource_type": "documents",
+                "resource_id": "doc-top-secret",
+                "resource_attributes": {
+                    "required_clearance": 3,
+                    "department": "Security"
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sim_ok["allowed"], json!(true));
+        assert_eq!(sim_ok["engine"], json!("embedded_rego"));
+
+        // 3. Superadmin ad-hoc Rego sandbox override
+        let custom_rego = r#"
+package authnz
+import rego.v1
+default allow := false
+allow if {
+    input.action == "approve_wire"
+    input.user.department == "Treasury"
+}
+"#;
+        let sandbox_ok: Value = client
+            .post(format!("{base}/admin/policies/simulate"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({
+                "subject": { "id": "u-tr", "roles": ["viewer"], "department": "Treasury" },
+                "action": "approve_wire",
+                "resource_type": "wires",
+                "rego_override": custom_rego
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sandbox_ok["allowed"], json!(true));
+        assert_eq!(sandbox_ok["engine"], json!("embedded_rego_sandbox"));
+
+        let sandbox_deny: Value = client
+            .post(format!("{base}/admin/policies/simulate"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({
+                "subject": { "id": "u-mkt", "roles": ["viewer"], "department": "Marketing" },
+                "action": "approve_wire",
+                "resource_type": "wires",
+                "rego_override": custom_rego
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sandbox_deny["allowed"], json!(false));
+
+        // 4. Hot-reload reloads rules.json + authnz.rego cleanly
+        let reload: Value = client
+            .post(format!("{base}/admin/policies/reload"))
+            .bearer_auth(&admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reload["rego_engine"]["loaded"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn admin_ui_and_admin_user_management() {
+        let cfg = test_ed25519_config(3600);
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+        let admin_tok = seed_superadmin_and_token(&state).await;
+
+        // 1. Admin Console UI returns 200 HTML with strict CSP & X-Frame-Options: DENY
+        let ui_resp = client.get(format!("{base}/admin/ui")).send().await.unwrap();
+        assert_eq!(ui_resp.status(), 200);
+        assert_eq!(ui_resp.headers().get("x-frame-options").unwrap(), "DENY");
+        assert!(ui_resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'"));
+        let html = ui_resp.text().await.unwrap();
+        assert!(html.contains("Auth N&amp;Z Admin Console"));
+        assert!(!html.contains("https://unpkg.com"));
+
+        // 2. Superadmin can create, list, and deactivate/promote users, but cannot lock out self
+        let created: Value = client
+            .post(format!("{base}/admin/users"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({
+                "username": "managed_usr",
+                "email": "managed@example.com",
+                "password": "ManagedPassword!2026",
+                "roles": ["viewer"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let managed_id = created["user"]["id"].as_str().unwrap().to_string();
+
+        let listed: Value = client
+            .get(format!("{base}/admin/users?role=viewer"))
+            .bearer_auth(&admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(listed["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["id"] == json!(managed_id)));
+
+        let patched: Value = client
+            .patch(format!("{base}/admin/users/{managed_id}"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({ "is_active": false, "roles": ["editor"] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patched["user"]["is_active"], json!(false));
+        assert_eq!(patched["user"]["roles"], json!(["editor"]));
+
+        // Self-deactivation guard
+        let me: Value = client
+            .get(format!("{base}/auth/me"))
+            .bearer_auth(&admin_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let my_id = me["user_id"].as_str().unwrap();
+        let self_disable = client
+            .patch(format!("{base}/admin/users/{my_id}"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({ "is_active": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(self_disable.status(), 400);
+
+        // 3. Disabling ADMIN_UI_ENABLED returns 404 on /admin/ui
+        let mut disabled_cfg = test_ed25519_config(3600);
+        disabled_cfg.admin_ui_enabled = false;
+        let (_st2, base2) = spawn_test_server(disabled_cfg).await;
+        let ui_off = client
+            .get(format!("{base2}/admin/ui"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ui_off.status(), 404);
     }
 }

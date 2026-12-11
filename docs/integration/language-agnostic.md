@@ -164,3 +164,11 @@ const authClient = createAuthNZClient({ baseUrl: "https://auth.example.com" });
 - **Node.js (napi-rs)**: [`bindings/node`](../../bindings/node) (`@l4s3r/authnz`).
 - **WebAssembly / Edge (wasm-bindgen)**: [`bindings/wasm`](../../bindings/wasm) (`@l4s3r/authnz-wasm`, verify-only for Cloudflare Workers / Deno / browsers).
 - **C / C++ / Universal FFI**: [`bindings/c`](../../bindings/c) (`libauthnz_ffi` + [`include/authnz.h`](../../bindings/c/include/authnz.h)).
+
+---
+
+## 7. Live OpenAPI 3.1, Embedded Rego (`regorus`) & Admin Console UI
+
+- **Live OpenAPI 3.1 Spec (`GET /openapi.json`) & Swagger UI (`GET /docs`):** Compile-time `utoipa` schema covering every v2.0/v2.1 endpoint (`BearerAuth`, `CookieAuth`, `BasicAuth`); legacy v1 snapshot remains available at `GET /openapi.v1.json`.
+- **Embedded Pure-Rust OPA Rego v1 (`regorus`):** Evaluates [`policies/authnz.rego`](../../policies/authnz.rego) (configurable via `REGO_ENABLED`, `REGO_POLICY_PATH`, `REGO_QUERY`) directly in-process in microseconds with zero external Go OPA sidecar, hot-reloadable via `POST /admin/policies/reload`, with ad-hoc superadmin sandbox simulation via `POST /admin/policies/simulate` (`rego_override`).
+- **Self-Hosted Zero-CDN Admin Console (`GET /admin/ui`):** Embedded single-file dark operational dashboard (`ADMIN_UI_ENABLED=true`, strict CSP + `X-Frame-Options: DENY`) for managing users, live JWKS key rotation, dynamic OIDC/SAML SSO providers, OAuth 2.1 M2M service clients, Standard Webhooks, Rego policy simulations, and audit logs.

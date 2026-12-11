@@ -35,7 +35,7 @@
 ### 2. Authorization (AuthZ), Interop & Multi-Tenancy
 - **Reverse-Proxy Forward-Auth (`GET /authz/forward`):** Zero-code auth for Caddy, Nginx `auth_request`, Traefik ForwardAuth, and Envoy `ext_authz` backed by [`policies/routes.yaml`](policies/routes.yaml) (ready-to-use proxy configs in [`deploy/proxies/`](deploy/proxies)).
 - **RFC 7662 Token Introspection (`POST /oauth/introspect`):** Real-time revocation & family checks authenticated via `service_clients`.
-- **Language-Neutral Authorization API (`POST /authz/check`, `POST /authz/check/batch`):** Hierarchical RBAC (`superadmin` > `admin` > `developer` > `editor` > `viewer`), declarative ABAC ([`policies/rules.json`](policies/rules.json)), and remote OPA ([`policies/authnz.rego`](policies/authnz.rego)) with atomic circuit breaker.
+- **Language-Neutral Authorization API (`POST /authz/check`, `POST /authz/check/batch`):** Hierarchical RBAC (`superadmin` > `admin` > `developer` > `editor` > `viewer`), declarative ABAC ([`policies/rules.json`](policies/rules.json)), **embedded pure-Rust OPA Rego v1 (`regorus`)** evaluating [`policies/authnz.rego`](policies/authnz.rego) in-process with zero sidecar + hot-reload & ad-hoc sandbox simulation, and optional remote OPA sidecar with atomic circuit breaker.
 - **Standard Webhooks & Outbox:** Signed (`webhook-id`, `webhook-timestamp`, `webhook-signature` HMAC-SHA256) async lifecycle events (`user.created`, `user.login`, `mfa.enabled`, `workspace.member.added`, `security.token_theft`) with transactional outbox retries.
 - **Multi-Tenant Workspaces:** Isolated tenant boundaries, scoped roles, invitations, and contextual `POST /auth/workspaces/switch`.
 
@@ -47,7 +47,7 @@
 - **Multi-Tier L1/L2 Caching:** Moka in-process L1 cache + Redis L2 cache with cluster-wide Pub/Sub invalidation.
 - **HTTP Conditional 304 Fast-Path:** Deterministic weak ETag (`W/"..."`) and `Cache-Control` negotiation on `/auth/me`, `/auth/webauthn/credentials`, and `/auth/trusted-devices`.
 - **Prometheus Metrics (`GET /metrics`) & Health Probes (`GET /health/live`, `GET /health/ready`, `GET /health`).**
-- **OpenAPI & Swagger UI:** `GET /openapi.json` and `GET /docs`.
+- **Live OpenAPI 3.1 (`utoipa`), Swagger UI & Built-In Admin Console:** Live compile-time OpenAPI 3.1 at `GET /openapi.json`, interactive Swagger UI at `GET /docs`, and a zero-CDN, CSP-hardened self-hosted Admin Console at `GET /admin/ui` (manage users, JWKS rotation, OIDC/SAML SSO providers, M2M service clients, webhooks, Rego policy simulator, and audit logs).
 - **Tamper-Evident Audit Logging:** Queryable security audit log with severity filtering (`GET /audit/logs`, `GET /workspaces/{id}/audit-logs`).
 
 ![Observability & Telemetry Architecture](assets/observability_telemetry_architecture.jpg)
@@ -111,6 +111,8 @@ JWT_USE_ED25519=true cargo run --bin authnz -- serve --memory-store
 ```
 
 Interactive Swagger docs: **http://localhost:8000/docs**  
+Built-in Admin Console: **http://localhost:8000/admin/ui**  
+Live OpenAPI 3.1 Spec: **http://localhost:8000/openapi.json**  
 OIDC Discovery: **http://localhost:8000/.well-known/openid-configuration**  
 JWKS: **http://localhost:8000/.well-known/jwks.json**
 

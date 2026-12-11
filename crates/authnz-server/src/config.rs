@@ -53,10 +53,14 @@ pub struct AppConfig {
     pub microsoft_client_secret: Option<String>,
     pub microsoft_tenant_id: String,
 
-    // Policy & OPA
+    // Policy, Embedded Rego (regorus) & Remote OPA
     pub opa_enabled: bool,
     pub opa_url: String,
     pub opa_timeout_seconds: f64,
+    pub rego_enabled: bool,
+    pub rego_policy_path: String,
+    pub rego_query: String,
+    pub admin_ui_enabled: bool,
     pub policy_cache_ttl_seconds: u64,
     pub policy_file_path: String,
     pub route_policy_file_path: String,
@@ -277,6 +281,10 @@ impl AppConfig {
             opa_enabled: env_bool("OPA_ENABLED", false),
             opa_url: env_str("OPA_URL", "http://localhost:8181/v1/data/authnz/allow"),
             opa_timeout_seconds: env_parse("OPA_TIMEOUT_SECONDS", 1.0),
+            rego_enabled: env_bool("REGO_ENABLED", true),
+            rego_policy_path: env_str("REGO_POLICY_PATH", "policies/authnz.rego"),
+            rego_query: env_str("REGO_QUERY", "data.authnz.allow"),
+            admin_ui_enabled: env_bool("ADMIN_UI_ENABLED", true),
             policy_cache_ttl_seconds: env_parse("POLICY_CACHE_TTL_SECONDS", 300),
             policy_file_path: env_str("POLICY_FILE_PATH", "policies/rules.json"),
             route_policy_file_path: env_str("ROUTE_POLICY_FILE_PATH", "policies/routes.yaml"),

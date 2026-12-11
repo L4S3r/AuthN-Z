@@ -52,6 +52,7 @@ percent-encoding = "2.3"
 rand = "0.8"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
 regex = "1.11"
+regorus = { version = "0.15", default-features = false, features = ["arc", "base64", "base64url", "glob", "hex", "regex", "semver", "time", "uuid", "urlquery"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 roxmltree = "0.20"
 rsa = { version = "0.9", features = ["sha2"] }
@@ -67,6 +68,7 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+utoipa = { version = "6.0", features = ["axum_extras", "chrono", "uuid"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
 x509-cert = { version = "0.2", features = ["pem"] }
 zeroize = { version = "1.8", features = ["derive"] }

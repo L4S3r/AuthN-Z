@@ -1,4 +1,4 @@
-use authnz_core::DeclarativePolicyEngine;
+use authnz_core::{DeclarativePolicyEngine, RoutePolicySet};
 use axum::{
     extract::State,
     routing::{get, post},
@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::{
     extractors::AuthPrincipal,
     http_error::{ApiError, ValidatedJson},
+    rego::{build_rego_input, EmbeddedRegoEngine},
     AppState,
 };
 
@@ -34,6 +35,12 @@ struct PolicySimulateRequest {
     resource_attributes: Value,
     #[serde(default = "default_empty_obj")]
     context: Value,
+    /// Optional ad-hoc Rego v1 policy source evaluated in a sandbox without mutating live policies.
+    #[serde(default)]
+    rego_override: Option<String>,
+    /// Optional Rego query path used with `rego_override` (defaults to configured `REGO_QUERY`).
+    #[serde(default)]
+    rego_query: Option<String>,
 }
 
 fn default_res_id() -> String {
@@ -54,6 +61,7 @@ async fn inspect_policies(
     }
 
     let engine = state.policy_engine.read().await;
+    let rego = state.rego_status().await;
     Ok(Json(json!({
         "status": "SUCCESS",
         "policy_file": state.config.policy_file_path,
@@ -62,11 +70,19 @@ async fn inspect_policies(
         "defined_roles": engine.defined_roles(),
         "abac_rules_count": engine.abac_rules().len(),
         "abac_rules": engine.abac_rules(),
+        "rego_engine": {
+            "enabled": rego.enabled,
+            "loaded": rego.loaded,
+            "policy_path": rego.policy_path,
+            "query": rego.query,
+            "policy_hash": rego.policy_hash,
+            "load_error": rego.load_error,
+        },
         "opa_integration": {
             "enabled": state.config.opa_enabled,
             "endpoint_url": state.config.opa_url,
-            "circuit_breaker_open": false,
-            "consecutive_failures": 0,
+            "circuit_breaker_open": state.opa_breaker.is_open(),
+            "consecutive_failures": state.opa_breaker.consecutive_failures(),
         },
     })))
 }
@@ -93,13 +109,26 @@ async fn reload_policies(
     let policy_hash = new_engine.policy_hash().to_string();
     let abac_count = new_engine.abac_rules().len();
     *state.policy_engine.write().await = new_engine;
+
+    if let Ok(raw_routes) = std::fs::read_to_string(&state.config.route_policy_file_path) {
+        *state.route_policies.write().await = RoutePolicySet::parse(&raw_routes);
+    }
+    let rego_status = state.reload_rego_policy().await;
     state.cache.invalidate_policy_cache().await;
 
     Ok(Json(json!({
         "status": if loaded_from_disk { "SUCCESS" } else { "FALLBACK_LOADED" },
-        "message": "Policy definitions reloaded and distributed caches evicted.",
+        "message": "Policy definitions (JSON, embedded Rego, and route policies) reloaded and distributed caches evicted.",
         "policy_hash": policy_hash,
         "abac_rules_count": abac_count,
+        "rego_engine": {
+            "enabled": rego_status.enabled,
+            "loaded": rego_status.loaded,
+            "policy_path": rego_status.policy_path,
+            "query": rego_status.query,
+            "policy_hash": rego_status.policy_hash,
+            "load_error": rego_status.load_error,
+        },
     })))
 }
 
@@ -138,16 +167,43 @@ async fn simulate_policy(
         default_simulated_subject(None)
     };
 
-    let allowed = state
-        .evaluate_policy(
+    let (allowed, engine_used) = if let Some(ref rego_src) = req.rego_override {
+        if !state.has_global_role(&principal.user, "superadmin").await {
+            return Err(ApiError::forbidden(
+                "Superadmin role required to evaluate ad-hoc Rego policy overrides.",
+            ));
+        }
+        let query = req
+            .rego_query
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&state.config.rego_query);
+        let declarative = state.policy_engine.read().await;
+        let rego_input = build_rego_input(
+            &declarative,
             &subject,
             &req.action,
             &req.resource_type,
             &req.resource_id,
             &req.resource_attributes,
             &req.context,
-        )
-        .await;
+        );
+        let decision = EmbeddedRegoEngine::evaluate_ad_hoc(rego_src, query, &rego_input)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        (decision, "embedded_rego_sandbox")
+    } else {
+        state
+            .evaluate_policy_detailed(
+                &subject,
+                &req.action,
+                &req.resource_type,
+                &req.resource_id,
+                &req.resource_attributes,
+                &req.context,
+                false,
+            )
+            .await
+    };
 
     let mut res_obj = req
         .resource_attributes
@@ -160,6 +216,7 @@ async fn simulate_policy(
     Ok(Json(json!({
         "status": "SUCCESS",
         "allowed": allowed,
+        "engine": engine_used,
         "evaluation_input": {
             "subject": subject,
             "action": req.action,
