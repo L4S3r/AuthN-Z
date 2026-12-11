@@ -1,0 +1,31 @@
+[package]
+name = "authnz-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure, I/O-free cryptographic, token, MFA, WebAuthn-compat, and RBAC/ABAC policy core for Auth N&Z."
+
+[dependencies]
+aes-gcm.workspace = true
+argon2.workspace = true
+base64.workspace = true
+bcrypt.workspace = true
+chrono.workspace = true
+ciborium.workspace = true
+data-encoding.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+hmac.workspace = true
+jsonwebtoken.workspace = true
+p256.workspace = true
+percent-encoding.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

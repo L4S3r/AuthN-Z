@@ -1,0 +1,618 @@
+//! Phase 4 Language-Agnostic Interop Surface (`routes/interop.rs`)
+//! - `GET /.well-known/jwks.json` (RFC 7517 public signing keys)
+//! - `GET /.well-known/openid-configuration` (OIDC Discovery)
+//! - `POST /oauth/introspect` (RFC 7662 token introspection — JSON or form-encoded, service_clients auth)
+//! - `GET /authz/forward` (Nginx `auth_request`, Traefik ForwardAuth, Caddy `forward_auth`, Envoy `ext_authz`
+//!   with `policies/routes.yaml` route-to-permission/role/public resolution)
+//! - `POST /authz/check` & `POST /authz/check/batch` (language-neutral RBAC/ABAC/OPA authorization API)
+//! - `GET/POST /admin/service-clients`, `GET/POST /admin/webhooks` (superadmin provisioning)
+//! - `GET /openapi.json` & `GET /docs` (OpenAPI schema & interactive Swagger UI)
+
+use authnz_store::{ServiceClientRecord, WebhookEndpointRecord};
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::Utc;
+use rand::RngCore;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use uuid::Uuid;
+
+use crate::{
+    extractors::AuthPrincipal,
+    http_error::{ApiError, ValidatedJson},
+    AppState,
+};
+
+const EMBEDDED_OPENAPI_V1: &str = include_str!("../../../../contract/openapi-v1.json");
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/.well-known/jwks.json", get(jwks_endpoint))
+        .route(
+            "/.well-known/openid-configuration",
+            get(openid_configuration),
+        )
+        .route("/oauth/introspect", post(token_introspect))
+        .route("/authz/forward", get(forward_auth))
+        .route("/authz/check", post(authz_check))
+        .route("/authz/check/batch", post(authz_check_batch))
+        .route(
+            "/admin/service-clients",
+            get(list_service_clients).post(create_service_client),
+        )
+        .route("/admin/webhooks", get(list_webhooks).post(create_webhook))
+        .route("/openapi.json", get(openapi_json))
+        .route("/docs", get(swagger_docs))
+}
+
+async fn jwks_endpoint(State(state): State<Arc<AppState>>) -> Response {
+    let body = serde_json::to_value(state.jwt.jwks()).unwrap_or_else(|_| json!({"keys": []}));
+    let mut resp = (StatusCode::OK, Json(body)).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=300"),
+    );
+    resp
+}
+
+async fn openid_configuration(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let issuer = state.config.public_issuer_url.trim_end_matches('/');
+    Json(json!({
+        "issuer": issuer,
+        "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
+        "introspection_endpoint": format!("{issuer}/oauth/introspect"),
+        "authorization_endpoint": format!("{issuer}/auth/oauth/google/login"),
+        "id_token_signing_alg_values_supported": ["EdDSA", "HS256"],
+        "subject_types_supported": ["public"],
+        "response_types_supported": ["code"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct IntrospectPayload {
+    token: String,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+}
+
+fn parse_basic_auth(headers: &HeaderMap) -> Option<(String, String)> {
+    let hdr = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let encoded = hdr
+        .strip_prefix("Basic ")
+        .or_else(|| hdr.strip_prefix("basic "))?
+        .trim();
+    let decoded = STANDARD.decode(encoded).ok()?;
+    let raw = String::from_utf8(decoded).ok()?;
+    let (id, secret) = raw.split_once(':')?;
+    Some((id.to_string(), secret.to_string()))
+}
+
+fn parse_introspect_body(headers: &HeaderMap, body: &Bytes) -> Result<IntrospectPayload, ApiError> {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+
+    if ct.contains("application/x-www-form-urlencoded") {
+        let mut token = None;
+        let mut client_id = None;
+        let mut client_secret = None;
+        let s = std::str::from_utf8(body)
+            .map_err(|_| ApiError::bad_request("Invalid UTF-8 form body."))?;
+        for pair in s.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let key = percent_encoding::percent_decode_str(&k.replace('+', " "))
+                    .decode_utf8_lossy()
+                    .to_string();
+                let val = percent_encoding::percent_decode_str(&v.replace('+', " "))
+                    .decode_utf8_lossy()
+                    .to_string();
+                match key.as_str() {
+                    "token" => token = Some(val),
+                    "client_id" => client_id = Some(val),
+                    "client_secret" => client_secret = Some(val),
+                    _ => {}
+                }
+            }
+        }
+        let token = token.filter(|t| !t.is_empty()).ok_or_else(|| {
+            ApiError::validation(vec![json!({
+                "field": "token",
+                "message": "Missing required 'token' form field.",
+                "type": "missing",
+            })])
+        })?;
+        return Ok(IntrospectPayload {
+            token,
+            client_id,
+            client_secret,
+        });
+    }
+
+    serde_json::from_slice::<IntrospectPayload>(body).map_err(|e| {
+        ApiError::validation(vec![json!({
+            "field": "body",
+            "message": format!("Invalid introspect JSON payload: {e}"),
+            "type": "json_invalid",
+        })])
+    })
+}
+
+async fn verify_introspect_caller(
+    state: &AppState,
+    headers: &HeaderMap,
+    payload: &IntrospectPayload,
+) -> Result<(), ApiError> {
+    let basic = parse_basic_auth(headers);
+    let provided_creds = match (
+        basic,
+        payload.client_id.as_deref(),
+        payload.client_secret.as_deref(),
+    ) {
+        (Some((id, sec)), _, _) => Some((id, sec)),
+        (None, Some(id), Some(sec)) => Some((id.to_string(), sec.to_string())),
+        _ => None,
+    };
+
+    if let Some((cid, csec)) = provided_creds {
+        let client = state
+            .store
+            .get_service_client(&cid)
+            .await?
+            .ok_or_else(|| ApiError::unauthorized("Invalid service client credentials."))?;
+        if !client.is_active
+            || !state
+                .verify_password_blocking(csec, client.client_secret_hash)
+                .await
+        {
+            return Err(ApiError::unauthorized(
+                "Invalid service client credentials.",
+            ));
+        }
+        if !client.scopes.iter().any(|s| s == "*" || s == "introspect") {
+            return Err(ApiError::forbidden(
+                "Service client lacks 'introspect' scope.",
+            ));
+        }
+        return Ok(());
+    }
+
+    let clients = state.store.list_service_clients().await.unwrap_or_default();
+    if state.config.require_introspect_client_auth || !clients.is_empty() {
+        return Err(ApiError::unauthorized(
+            "Service client authentication (Basic or client_id/client_secret) is required for /oauth/introspect.",
+        ));
+    }
+    Ok(())
+}
+
+async fn token_introspect(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let req = parse_introspect_body(&headers, &body)?;
+    verify_introspect_caller(&state, &headers, &req).await?;
+
+    if state.cache.is_token_revoked(&req.token).await {
+        return Ok(Json(json!({ "active": false })));
+    }
+    let Ok(claims) = state.jwt.decode_and_verify(&req.token) else {
+        return Ok(Json(json!({ "active": false })));
+    };
+    if state.cache.is_token_revoked(&claims.jti).await {
+        return Ok(Json(json!({ "active": false })));
+    }
+    if let Some(ref fid) = claims.family_id {
+        if state.cache.is_family_revoked(fid).await {
+            return Ok(Json(json!({ "active": false })));
+        }
+    }
+
+    Ok(Json(json!({
+        "active": true,
+        "sub": claims.sub,
+        "jti": claims.jti,
+        "iat": claims.iat,
+        "exp": claims.exp,
+        "token_type": format!("{:?}", claims.token_type).to_lowercase(),
+        "family_id": claims.family_id,
+        "roles": claims.extra.get("roles").cloned().unwrap_or_else(|| json!([])),
+        "workspace_id": claims.extra.get("workspace_id").cloned().unwrap_or(Value::Null),
+    })))
+}
+
+/// Forward-Auth endpoint for Nginx `auth_request`, Traefik ForwardAuth, Caddy `forward_auth`, and Envoy.
+/// Evaluates `X-Forwarded-Method` + `X-Forwarded-Uri` (or `X-Original-URI`) against `policies/routes.yaml`
+/// and optional `X-Authz-Required-Permission` header.
+async fn forward_auth(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let fwd_method = headers
+        .get("x-forwarded-method")
+        .or_else(|| headers.get("x-original-method"))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("GET");
+    let fwd_uri = headers
+        .get("x-forwarded-uri")
+        .or_else(|| headers.get("x-original-uri"))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let matched_rule = if !fwd_uri.is_empty() {
+        let policies = state.route_policies.read().await;
+        policies.match_route(fwd_method, fwd_uri).cloned()
+    } else {
+        None
+    };
+
+    // Public route rule allows anonymous requests straight through (while still decorating headers if authenticated)
+    let principal = match AuthPrincipal::from_headers(&headers, &state).await {
+        Ok(p) => Some(p),
+        Err(err) => {
+            if matched_rule.as_ref().is_some_and(|r| r.public) {
+                None
+            } else {
+                return Err(err);
+            }
+        }
+    };
+
+    let Some(principal) = principal else {
+        return Ok(StatusCode::OK.into_response());
+    };
+
+    // Enforce matched route policy (`role` / `permission`)
+    if let Some(ref rule) = matched_rule {
+        if let Some(ref required_role) = rule.role {
+            if !state.has_global_role(&principal.user, required_role).await {
+                return Err(ApiError::forbidden(format!(
+                    "Missing required role for route: {required_role}"
+                )));
+            }
+        }
+        if let Some(ref required_perm) = rule.permission {
+            let engine = state.policy_engine.read().await;
+            if !engine.has_permission(&principal.user.roles, required_perm) {
+                return Err(ApiError::forbidden(format!(
+                    "Missing required permission for route: {required_perm}"
+                )));
+            }
+        }
+    }
+
+    // Optional explicit permission header injected by reverse proxy rule
+    if let Some(req_perm) = headers
+        .get("x-authz-required-permission")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+    {
+        let engine = state.policy_engine.read().await;
+        if !engine.has_permission(&principal.user.roles, req_perm) {
+            return Err(ApiError::forbidden(format!(
+                "Missing required permission: {req_perm}"
+            )));
+        }
+    }
+
+    let mut resp = StatusCode::OK.into_response();
+    let h = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&principal.user.id.to_string()) {
+        h.insert(HeaderName::from_static("x-auth-user-id"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&principal.user.email) {
+        h.insert(HeaderName::from_static("x-auth-email"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&principal.user.roles.join(",")) {
+        h.insert(HeaderName::from_static("x-auth-roles"), v);
+    }
+    if let Some(ws) = principal
+        .claims
+        .extra
+        .get("workspace_id")
+        .and_then(Value::as_str)
+    {
+        if let Ok(v) = HeaderValue::from_str(ws) {
+            h.insert(HeaderName::from_static("x-auth-workspace-id"), v);
+        }
+    }
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthzCheckItem {
+    #[serde(default)]
+    subject: Option<Value>,
+    action: String,
+    resource_type: String,
+    #[serde(default = "default_resource_id")]
+    resource_id: String,
+    #[serde(default = "default_obj")]
+    resource_attributes: Value,
+    #[serde(default = "default_obj")]
+    context: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthzCheckBatchRequest {
+    checks: Vec<AuthzCheckItem>,
+}
+
+fn default_resource_id() -> String {
+    "*".to_string()
+}
+fn default_obj() -> Value {
+    json!({})
+}
+
+fn principal_to_subject(principal: &AuthPrincipal) -> Value {
+    json!({
+        "id": principal.user.id.to_string(),
+        "username": principal.user.username,
+        "email": principal.user.email,
+        "roles": principal.user.roles,
+        "clearance": principal.user.metadata.get("clearance").and_then(Value::as_i64).unwrap_or(1),
+        "department": principal.user.metadata.get("department").and_then(Value::as_str).unwrap_or("General"),
+        "is_superadmin": principal.user.roles.iter().any(|r| r.eq_ignore_ascii_case("superadmin")),
+    })
+}
+
+async fn authz_check(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    ValidatedJson(req): ValidatedJson<AuthzCheckItem>,
+) -> Result<Json<Value>, ApiError> {
+    let subject = req
+        .subject
+        .unwrap_or_else(|| principal_to_subject(&principal));
+    let allowed = state
+        .evaluate_policy(
+            &subject,
+            &req.action,
+            &req.resource_type,
+            &req.resource_id,
+            &req.resource_attributes,
+            &req.context,
+        )
+        .await;
+    Ok(Json(json!({
+        "status": "SUCCESS",
+        "allowed": allowed,
+    })))
+}
+
+async fn authz_check_batch(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    ValidatedJson(req): ValidatedJson<AuthzCheckBatchRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let default_sub = principal_to_subject(&principal);
+    let mut results = Vec::with_capacity(req.checks.len());
+    for item in req.checks {
+        let sub = item.subject.unwrap_or_else(|| default_sub.clone());
+        let allowed = state
+            .evaluate_policy(
+                &sub,
+                &item.action,
+                &item.resource_type,
+                &item.resource_id,
+                &item.resource_attributes,
+                &item.context,
+            )
+            .await;
+        results.push(json!({
+            "action": item.action,
+            "resource_type": item.resource_type,
+            "resource_id": item.resource_id,
+            "allowed": allowed,
+        }));
+    }
+    Ok(Json(json!({
+        "status": "SUCCESS",
+        "results": results,
+    })))
+}
+
+// --- Superadmin Service Clients & Webhooks Management ---
+
+#[derive(Debug, Deserialize)]
+struct CreateServiceClientRequest {
+    name: String,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+}
+
+async fn list_service_clients(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+) -> Result<Json<Value>, ApiError> {
+    if !state.has_global_role(&principal.user, "superadmin").await {
+        return Err(ApiError::forbidden("Superadmin role required."));
+    }
+    let clients = state.store.list_service_clients().await?;
+    let items: Vec<Value> = clients
+        .into_iter()
+        .map(|c| {
+            json!({
+                "id": c.id.to_string(),
+                "client_id": c.client_id,
+                "name": c.name,
+                "scopes": c.scopes,
+                "is_active": c.is_active,
+                "created_at": c.created_at.to_rfc3339(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "status": "SUCCESS", "clients": items })))
+}
+
+async fn create_service_client(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    ValidatedJson(req): ValidatedJson<CreateServiceClientRequest>,
+) -> Result<Response, ApiError> {
+    if !state.has_global_role(&principal.user, "superadmin").await {
+        return Err(ApiError::forbidden("Superadmin role required."));
+    }
+    let client_id = req
+        .client_id
+        .unwrap_or_else(|| format!("svc_{}", &Uuid::new_v4().simple().to_string()[..16]));
+    let mut secret_bytes = [0u8; 24];
+    rand::rngs::OsRng.fill_bytes(&mut secret_bytes);
+    let client_secret = format!("sec_{}", hex::encode(secret_bytes));
+    let secret_hash = state.hash_password_blocking(client_secret.clone()).await?;
+
+    let rec = state
+        .store
+        .create_service_client(ServiceClientRecord {
+            id: Uuid::new_v4(),
+            client_id: client_id.clone(),
+            client_secret_hash: secret_hash,
+            name: req.name,
+            scopes: req
+                .scopes
+                .unwrap_or_else(|| vec!["introspect".into(), "authz:check".into()]),
+            is_active: true,
+            created_at: Utc::now(),
+        })
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "status": "SUCCESS",
+            "id": rec.id.to_string(),
+            "client_id": rec.client_id,
+            "client_secret": client_secret,
+            "name": rec.name,
+            "scopes": rec.scopes,
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateWebhookRequest {
+    url: String,
+    #[serde(default)]
+    signing_secret: Option<String>,
+    #[serde(default)]
+    events: Option<Vec<String>>,
+    #[serde(default)]
+    is_sync: bool,
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: i32,
+}
+
+fn default_timeout_ms() -> i32 {
+    3000
+}
+
+async fn list_webhooks(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+) -> Result<Json<Value>, ApiError> {
+    if !state.has_global_role(&principal.user, "superadmin").await {
+        return Err(ApiError::forbidden("Superadmin role required."));
+    }
+    let eps = state.store.list_active_webhook_endpoints().await?;
+    let items: Vec<Value> = eps
+        .into_iter()
+        .map(|e| {
+            json!({
+                "id": e.id.to_string(),
+                "url": e.url,
+                "events": e.events,
+                "is_sync": e.is_sync,
+                "timeout_ms": e.timeout_ms,
+                "is_active": e.is_active,
+                "created_at": e.created_at.to_rfc3339(),
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "status": "SUCCESS", "webhooks": items })))
+}
+
+async fn create_webhook(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    ValidatedJson(req): ValidatedJson<CreateWebhookRequest>,
+) -> Result<Response, ApiError> {
+    if !state.has_global_role(&principal.user, "superadmin").await {
+        return Err(ApiError::forbidden("Superadmin role required."));
+    }
+    let signing_secret = req.signing_secret.unwrap_or_else(|| {
+        let mut raw = [0u8; 24];
+        rand::rngs::OsRng.fill_bytes(&mut raw);
+        format!("whsec_{}", STANDARD.encode(raw))
+    });
+    let rec = state
+        .store
+        .create_webhook_endpoint(WebhookEndpointRecord {
+            id: Uuid::new_v4(),
+            url: req.url,
+            signing_secret: signing_secret.clone(),
+            events: req.events.unwrap_or_else(|| vec!["*".into()]),
+            is_sync: req.is_sync,
+            timeout_ms: req.timeout_ms,
+            is_active: true,
+            created_at: Utc::now(),
+        })
+        .await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "status": "SUCCESS",
+            "id": rec.id.to_string(),
+            "url": rec.url,
+            "signing_secret": signing_secret,
+            "events": rec.events,
+            "is_sync": rec.is_sync,
+            "timeout_ms": rec.timeout_ms,
+        })),
+    )
+        .into_response())
+}
+
+async fn openapi_json() -> Response {
+    let parsed: Value = serde_json::from_str(EMBEDDED_OPENAPI_V1).unwrap_or_else(|_| json!({}));
+    (StatusCode::OK, Json(parsed)).into_response()
+}
+
+async fn swagger_docs() -> Html<&'static str> {
+    Html(
+        r##"<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Auth N&amp;Z — API Documentation</title>
+    <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
+  </head>
+  <body>
+    <div id="swagger-ui"></div>
+    <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+    <script>
+      window.onload = () => {
+        window.ui = SwaggerUIBundle({ url: "/openapi.json", dom_id: "#swagger-ui" });
+      };
+    </script>
+  </body>
+</html>"##,
+    )
+}

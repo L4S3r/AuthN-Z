@@ -1,0 +1,26 @@
+# Auth N&Z Forward-Auth Route-to-Permission Mapping (used by GET /authz/forward)
+# Reverse proxies (Nginx auth_request, Traefik ForwardAuth, Caddy forward_auth, Envoy ext_authz)
+# pass X-Forwarded-Method and X-Forwarded-Uri (or X-Original-URI) to GET /authz/forward.
+# Rules are evaluated top-to-bottom; first match wins. Unmatched routes require valid auth only.
+routes:
+  - method: GET
+    path: /public/*
+    public: true
+  - method: GET
+    path: /health
+    public: true
+  - method: "*"
+    path: /api/admin/*
+    role: admin
+  - method: DELETE
+    path: /api/workspaces/*
+    permission: workspaces:delete
+  - method: POST
+    path: /api/tasks
+    permission: tasks:create
+  - method: DELETE
+    path: /api/tasks/*
+    permission: tasks:delete
+  - method: GET
+    path: /api/reports/*
+    permission: reports:read

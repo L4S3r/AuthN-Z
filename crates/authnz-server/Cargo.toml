@@ -1,0 +1,31 @@
+[package]
+name = "authnz-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Axum HTTP gateway, middleware, and language-agnostic IAM server for Auth N&Z."
+
+[dependencies]
+authnz-core = { path = "../authnz-core" }
+authnz-store = { path = "../authnz-store" }
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+ciborium.workspace = true
+dotenvy.workspace = true
+hex.workspace = true
+http.workspace = true
+lettre.workspace = true
+percent-encoding.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true

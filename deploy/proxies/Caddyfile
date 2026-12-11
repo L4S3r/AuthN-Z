@@ -1,0 +1,21 @@
+# Auth N&Z Forward-Auth example for Caddy v2
+# Protects ANY backend service (Go, Node, Python, Java, PHP, Ruby) with zero auth code.
+
+:8080 {
+    # Auth N&Z public IAM endpoints pass straight through
+    handle /auth/* {
+        reverse_proxy authnz:8000
+    }
+    handle /.well-known/* {
+        reverse_proxy authnz:8000
+    }
+
+    # Protected backend application behind forward_auth
+    handle {
+        forward_auth authnz:8000 {
+            uri /authz/forward
+            copy_headers X-Auth-User-Id X-Auth-Email X-Auth-Roles X-Auth-Workspace-Id
+        }
+        reverse_proxy app-backend:3000
+    }
+}

@@ -1,0 +1,37 @@
+# Auth N&Z Forward-Auth dynamic configuration for Traefik v3
+http:
+  middlewares:
+    authnz-forward:
+      forwardAuth:
+        address: "http://authnz:8000/authz/forward"
+        trustForwardHeader: true
+        authResponseHeaders:
+          - "X-Auth-User-Id"
+          - "X-Auth-Email"
+          - "X-Auth-Roles"
+          - "X-Auth-Workspace-Id"
+
+  routers:
+    authnz-iam:
+      rule: "PathPrefix(`/auth`) || PathPrefix(`/.well-known`)"
+      service: authnz-service
+      entryPoints:
+        - web
+
+    protected-app:
+      rule: "PathPrefix(`/api`)"
+      middlewares:
+        - authnz-forward
+      service: app-backend
+      entryPoints:
+        - web
+
+  services:
+    authnz-service:
+      loadBalancer:
+        servers:
+          - url: "http://authnz:8000"
+    app-backend:
+      loadBalancer:
+        servers:
+          - url: "http://app-backend:3000"

@@ -16,3 +16,7 @@ digest.txt
 REFACTORING_REPORT.md
 /test-env
 digest.md
+target/
+**/*.rs.bk
+*.pyd
+*.so

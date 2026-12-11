@@ -1,0 +1,65 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/authnz-core",
+    "crates/authnz-store",
+    "crates/authnz-server",
+    "crates/authnz-cli",
+    "bindings/python",
+]
+default-members = [
+    "crates/authnz-core",
+    "crates/authnz-store",
+    "crates/authnz-server",
+    "crates/authnz-cli",
+]
+exclude = [
+    "bindings/node",
+    "bindings/wasm",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/L4S3r/AuthN-Z"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+argon2 = "0.5"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
+bcrypt = "0.17"
+chrono = { version = "0.4", features = ["serde"] }
+ciborium = "0.2"
+clap = { version = "4.5", features = ["derive", "env"] }
+data-encoding = "2.6"
+dotenvy = "0.15"
+ed25519-dalek = { version = "2.1", features = ["rand_core", "pkcs8"] }
+hex = "0.4"
+hmac = "0.12"
+http = "1.2"
+jsonwebtoken = { version = "9.3", default-features = false, features = ["use_pem"] }
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
+moka = { version = "0.12", features = ["future"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
+percent-encoding = "2.3"
+rand = "0.8"
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+regex = "1.11"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
+subtle = "2.6"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
