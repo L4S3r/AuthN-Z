@@ -1,4 +1,4 @@
-name: Publish Python Package to PyPI
+name: Publish Releases (Rust Binaries & PyPI Maturin Wheels)
 
 on:
   release:
@@ -6,39 +6,160 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write # Required for PyPI Trusted Publishing (OIDC)
 
 jobs:
-  build-and-publish:
-    name: Build & Publish to PyPI
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write # Required for PyPI Trusted Publishing (OIDC)
-      contents: read
+  build-rust-binaries:
+    name: Build Rust authnz binary (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin: authnz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: authnz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: authnz.exe
 
     steps:
-      - name: Checkout repository code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release authnz binary
+        run: cargo build --release --bin authnz --target ${{ matrix.target }}
+
+      - name: Package release archive & SHA-256 checksum (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          cp target/${{ matrix.target }}/release/${{ matrix.bin }} release-assets/
+          cp -r policies release-assets/
+          tar -czf authnz-${{ matrix.target }}.tar.gz -C release-assets .
+          sha256sum authnz-${{ matrix.target }}.tar.gz > authnz-${{ matrix.target }}.tar.gz.sha256
+
+      - name: Package release archive & SHA-256 checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/${{ matrix.bin }} release-assets/
+          Copy-Item -Recurse policies release-assets/
+          Compress-Archive -Path release-assets\* -DestinationPath authnz-${{ matrix.target }}.zip
+          $hash = (Get-FileHash authnz-${{ matrix.target }}.zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  authnz-${{ matrix.target }}.zip" | Out-File -Encoding ascii authnz-${{ matrix.target }}.zip.sha256
+
+      - name: Upload Rust binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-bin-${{ matrix.target }}
+          path: authnz-${{ matrix.target }}.*
+
+  publish-github-release:
+    name: Attach Rust Binaries to GitHub Release
+    needs: build-rust-binaries
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Attach binaries and checksums to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+
+  build-python-wheels:
+    name: Build PyO3 abi3 wheel (${{ matrix.os }} / ${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64
+            manylinux: "2014"
+          - os: macos-latest
+            target: aarch64
+            manylinux: ""
+          - os: windows-latest
+            target: x64
+            manylinux: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (builds abi3-py310 wheels for Python 3.10-3.14)
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: 'pip'
 
-      - name: Install build dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install build twine
+      - name: Build maturin wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist --compatibility ${{ matrix.manylinux || 'off' }}
+          manylinux: ${{ matrix.manylinux || 'off' }}
 
-      - name: Build wheel and source distribution
-        run: |
-          python -m build
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}-${{ matrix.target }}
+          path: dist/*.whl
 
-      - name: Verify package distributions
-        run: |
-          twine check dist/*
+  build-python-sdist:
+    name: Build Python sdist
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Publish package distributions to PyPI
+      - name: Build source distribution via maturin
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-sdist
+          path: dist/*.tar.gz
+
+  publish-pypi:
+    name: Publish l4s3r-authnz wheels & sdist to PyPI
+    needs: [build-python-wheels, build-python-sdist]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all wheels and sdist
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish distributions to PyPI (OIDC Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true

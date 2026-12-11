@@ -7,10 +7,32 @@ on:
     branches: [ master, main ]
 
 jobs:
-  test:
-    name: Test on Python ${{ matrix.python-version }}
+  rust-workspace:
+    name: Rust Workspace & Native Bindings (fmt, clippy, tests)
     runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v4
 
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting, clippy, and unit/golden compatibility tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test -- --nocapture
+
+      - name: Verify Node (napi-rs) and WASM (wasm-bindgen) bindings compile
+        run: |
+          cargo check --manifest-path bindings/node/Cargo.toml
+          cargo check --manifest-path bindings/wasm/Cargo.toml
+
+  rust-live-contract-and-sdks:
+    name: Live Rust Server (Postgres 16 + Redis 7) + Contract Suite + Polyglot SDKs
+    runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:16-alpine
@@ -36,39 +58,92 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
-
     env:
-      ENVIRONMENT: test
-      DATABASE_URL: postgresql+asyncpg://authnz_app:testpassword123@127.0.0.1:5432/authnz_test
-      TEST_DATABASE_URL: postgresql+asyncpg://authnz_app:testpassword123@127.0.0.1:5432/authnz_test
+      ENVIRONMENT: testing
+      DATABASE_URL: postgres://authnz_app:testpassword123@127.0.0.1:5432/authnz_test
       REDIS_HOST: 127.0.0.1
       REDIS_PORT: 6379
+      REQUIRE_REDIS: "true"
+      JWT_USE_ED25519: "true"
       JWT_SECRET_KEY: test_ci_super_secret_jwt_key_1234567890
+      AUTHNZ_KEY_ENCRYPTION_KEY: test_ci_key_encryption_secret_32_bytes
+      AUTHNZ_ISSUER_URL: http://127.0.0.1:8099
+      WEBAUTHN_RP_ID: localhost
+      FRONTEND_URL: http://localhost:3000
 
     steps:
       - name: Check out repository code
         uses: actions/checkout@v4
 
+      - name: Set up Rust, Python, Node, and Go
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Install Python SDK & test dependencies and build PyO3 native core
+        run: |
+          pip install maturin -r requirements.txt
+          pip install --no-build-isolation -e .
+
+      - name: Build Rust authnz binary and run SQLx Postgres migrations
+        run: |
+          cargo build --bin authnz
+          ./target/debug/authnz migrate
+
+      - name: Run full HTTP contract suite + TypeScript SDK + Python v2 SDK against live Rust server
+        run: |
+          ./target/debug/authnz serve --host 127.0.0.1 --port 8099 &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8099/health > /dev/null; then break; fi
+            sleep 0.5
+          done
+          export AUTHNZ_BASE_URL=http://127.0.0.1:8099
+          pytest -c contract/pytest.ini contract/tests -v
+          node --test sdks/typescript/test/sdk.test.ts
+          pytest tests -v
+          pytest apps/tasktracker/tests -v
+
+      - name: Run Go SDK tests
+        working-directory: sdks/go
+        run: go test -v ./...
+
+  python-sdk-matrix:
+    name: Python v2.0 SDK & PyO3 Core (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-          cache: 'pip'
+          cache: "pip"
 
-      - name: Install dependencies and package
+      - name: Install package, compile PyO3 extension, and run SDK + TaskTracker tests
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install --upgrade pip maturin
           pip install -r requirements.txt
-          pip install -e .
-
-      - name: Apply database schema migrations
-        run: |
-          alembic upgrade head
-
-      - name: Run automated test suite
-        run: |
-          pytest -v
+          pip install --no-build-isolation -e .
+          pytest tests -v
+          pytest apps/tasktracker/tests -v

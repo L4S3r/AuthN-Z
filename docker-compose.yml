@@ -1,35 +1,41 @@
 # =============================================================================
-# Auth N&Z - Complete Self-Contained Docker Compose Stack (OPTIONAL)
+# Auth N&Z v2 — Language-Agnostic Rust IAM Stack
 # =============================================================================
-# NOTE: This containerized stack is completely OPTIONAL.
-# For resource-constrained environments (e.g. low-RAM mini-servers / VPS),
-# running bare-metal Python via systemd (`uvicorn server:app`) uses only ~50MB RAM.
+# Starts:
+#   - authnz (Rust Axum gateway + EdDSA JWKS + Forward-Auth + Standard Webhooks)
+#   - postgres (PostgreSQL 16)
+#   - redis (Redis 7 sessions, L2 profile/policy caches, pub/sub invalidation)
+# Optional profiles:
+#   docker compose --profile opa up -d     (starts OPA sidecar)
+#   docker compose --profile proxy up -d   (starts Caddy forward-auth gateway)
 # =============================================================================
-
-version: "3.8"
 
 services:
-  # 1. Auth N&Z Identity Gateway
-  auth-api:
+  authnz:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: authnz_gateway
     restart: unless-stopped
     ports:
-      - "${PORT:-8000}:8000"
-    env_file:
-      - ${ENV_FILE:-.env.docker}
+      - "${AUTHNZ_PORT:-8000}:8000"
     environment:
       - ENVIRONMENT=${ENVIRONMENT:-development}
-      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER:-authnz_app}:${POSTGRES_PASSWORD:-password123}@postgres:5432/${POSTGRES_DB:-authnz}
+      - AUTHNZ_HOST=0.0.0.0
+      - AUTHNZ_PORT=8000
+      - AUTHNZ_ISSUER_URL=${AUTHNZ_ISSUER_URL:-http://localhost:8000}
+      - DATABASE_URL=postgres://${POSTGRES_USER:-authnz_app}:${POSTGRES_PASSWORD:-password123}@postgres:5432/${POSTGRES_DB:-authnz}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - REQUIRE_REDIS=${REQUIRE_REDIS:-true}
+      - JWT_USE_ED25519=${JWT_USE_ED25519:-true}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:-9d4e5f6a7b8c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e}
+      - AUTHNZ_KEY_ENCRYPTION_KEY=${AUTHNZ_KEY_ENCRYPTION_KEY:-change_me_in_production_32_byte_key}
       - PASSWORD_HASH_ALGORITHM=${PASSWORD_HASH_ALGORITHM:-argon2id}
-      - OPA_ENABLED=${OPA_ENABLED:-true}
+      - POLICY_FILE_PATH=/app/policies/rules.json
+      - ROUTE_POLICY_FILE_PATH=/app/policies/routes.yaml
+      - OPA_ENABLED=${OPA_ENABLED:-false}
       - OPA_URL=http://opa:8181/v1/data/authnz/allow
     depends_on:
       postgres:
@@ -39,7 +45,6 @@ services:
     networks:
       - authnz_net
 
-  # 2. PostgreSQL 16 Relational Persistence
   postgres:
     image: postgres:16-alpine
     container_name: authnz_postgres
@@ -60,7 +65,6 @@ services:
     networks:
       - authnz_net
 
-  # 3. Redis 7 Distributed Session & Cache Store
   redis:
     image: redis:7-alpine
     container_name: authnz_redis
@@ -77,10 +81,10 @@ services:
     networks:
       - authnz_net
 
-  # 4. Open Policy Agent (OPA) Sidecar (Optional)
   opa:
     image: openpolicyagent/opa:latest
     container_name: authnz_opa
+    profiles: ["opa"]
     restart: unless-stopped
     ports:
       - "8181:8181"
@@ -91,11 +95,20 @@ services:
       - "/policies"
     volumes:
       - ./policies:/policies:ro
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://localhost:8181/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+    networks:
+      - authnz_net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: authnz_caddy
+    profiles: ["proxy"]
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./deploy/proxies/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - authnz
     networks:
       - authnz_net
 

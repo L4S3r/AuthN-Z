@@ -12,10 +12,13 @@ description: >-
 
 This skill provides an architectural blueprint and runbook for **Auth N&Z** (`l4s3r-authnz`), a modular, production-grade, NIST-compliant Identity and Access Management (IAM) framework and authorization adapter for Python and FastAPI.
 
-- **PyPI Package**: `l4s3r-authnz` (v1.1.0)
-- **Installation**: `pip install l4s3r-authnz`
+- **Rust Standalone Binary**: `authnz` (`crates/authnz-cli`, `crates/authnz-server`, `crates/authnz-store`, `crates/authnz-core`)
+- **Language-Agnostic Surface**: EdDSA JWKS (`/.well-known/jwks.json`), OIDC Discovery (`/.well-known/openid-configuration`), RFC 7662 Introspection (`POST /oauth/introspect`), Reverse-Proxy Forward-Auth (`GET /authz/forward` + `policies/routes.yaml`), Authorization API (`POST /authz/check`, `/authz/check/batch`), Standard Webhooks + sync `oauth.provision`
+- **Native Bindings & SDKs**: PyO3 (`bindings/python` -> `auth_nz._core`), napi-rs (`bindings/node`), WASM (`bindings/wasm`), TypeScript SDK (`sdks/typescript`), Go SDK (`sdks/go`), Python v2.0 (`auth_nz/{core,jwks,client,guards,models,exceptions}.py`)
+- **PyPI Package**: `l4s3r-authnz` (v2.0.0 — lean Rust PyO3 + JWKS/client/guards/mixin SDK; legacy v1 Python server retired)
+- **Extracted Domain App**: TaskTracker moved to [`apps/tasktracker/`](../../apps/tasktracker)
 - **Repository**: [https://github.com/L4S3r/AuthN-Z](https://github.com/L4S3r/AuthN-Z)
-- **Primary CLI**: `authnz`
+- **Primary CLI**: `authnz` (`serve`, `migrate`, `users`, `workspaces`, `policies`, `audit`, `health`, `db`, `seed-admin`, `promote-admin`, `keys generate|rotate`, `clients`, `webhooks`)
 
 ---
 
@@ -247,8 +250,17 @@ authnz metrics dump
 
 ## 3. Testing Strategy
 
-Run the automated offline test suite:
 ```bash
-pytest
+# Rust workspace formatting, clippy, golden compatibility & unit tests
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+
+# Live Rust server + black-box HTTP contract & cross-language interop suite + TypeScript SDK
+AUTHNZ_BASE_URL=http://127.0.0.1:8099 pytest -c contract/pytest.ini contract/tests -v
+AUTHNZ_BASE_URL=http://127.0.0.1:8099 node --test sdks/typescript/test/sdk.test.ts
+
+# Python core package & extracted TaskTracker tests
+pytest tests -v
+pytest apps/tasktracker/tests -v
 ```
-*62 passed unit and integration tests across cryptography, guards, router factory, policies, OPA, observability, L1/L2 query caching, ETags, and BYOU isolation.*

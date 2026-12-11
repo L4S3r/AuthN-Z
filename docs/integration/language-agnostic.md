@@ -1,0 +1,109 @@
+# Language-Agnostic Integration Guide (Auth N&Z v2)
+
+Auth N&Z runs as a standalone Rust IAM engine (`authnz serve`) **and** ships native embedded libraries (`authnz-server`, PyO3, napi-rs, WASM). Any backend in **TypeScript/Node.js, Go, Python, Rust, Java, C#, PHP, Ruby, or Edge Workers** can authenticate and authorize users through one of four integration patterns.
+
+---
+
+## 1. Zero-Code Reverse-Proxy Forward-Auth (Any Language)
+
+Put Caddy, Nginx, Traefik, or Envoy in front of your service and point forward-auth to `GET /authz/forward`. Auth N&Z validates the `Authorization: Bearer` token or `access_token` HttpOnly cookie, checks route rules in [`policies/routes.yaml`](../../policies/routes.yaml), and injects trusted identity headers into upstream requests:
+
+- `X-Auth-User-Id`
+- `X-Auth-Email`
+- `X-Auth-Roles`
+- `X-Auth-Workspace-Id`
+
+Ready-to-use configurations live in [`deploy/proxies/`](../../deploy/proxies):
+- Caddy v2: [`deploy/proxies/Caddyfile`](../../deploy/proxies/Caddyfile)
+- Nginx `auth_request`: [`deploy/proxies/nginx.conf`](../../deploy/proxies/nginx.conf)
+- Traefik v3: [`deploy/proxies/traefik.yml`](../../deploy/proxies/traefik.yml)
+
+---
+
+## 2. Stateless Asymmetric JWT Verification (EdDSA / JWKS)
+
+Enable Ed25519 asymmetric signing on the Auth N&Z server (`JWT_USE_ED25519=true`). Downstream services never share a signing secret—they fetch public keys from:
+
+- `GET /.well-known/openid-configuration`
+- `GET /.well-known/jwks.json`
+
+Rotate signing keys with zero downtime (retired keys stay published in JWKS during the active access-token grace window):
+
+```bash
+authnz keys rotate
+```
+
+For existing HS256 deployments migrating to EdDSA, set `JWT_LEGACY_HS256_ACCEPT_UNTIL` (RFC 3339 timestamp or Unix seconds) so in-flight v1 tokens continue verifying until refresh tokens naturally rotate.
+
+---
+
+## 3. Real-Time Revocation & Fine-Grained Authorization APIs
+
+- **RFC 7662 Token Introspection (`POST /oauth/introspect`)**: Accepts `application/x-www-form-urlencoded` or JSON (`{"token": "..."}`), authenticated via HTTP Basic or body `client_id` / `client_secret` provisioned with `authnz clients create --name billing-api`. Reports immediate `active: false` upon logout or token-family theft cascade.
+- **Authorization API (`POST /authz/check` & `POST /authz/check/batch`)**: Evaluates RBAC, ABAC (`policies/rules.json`), and optional remote OPA (`policies/authnz.rego` with circuit breaker) using the same L1/L2 permission cache.
+- **Live OpenAPI & Swagger**: `GET /openapi.json` and `GET /docs`.
+
+---
+
+## 4. Standard Webhooks & Synchronous OAuth Provisioning
+
+Auth N&Z delivers lifecycle events (`user.created`, `user.login`, `mfa.enabled`, `workspace.member.added`, `security.token_theft`) via a transactional `webhook_outbox` with exponential backoff and **Standard Webhooks** headers:
+
+- `webhook-id`: `msg_<id>`
+- `webhook-timestamp`: Unix seconds
+- `webhook-signature`: `v1,<base64(HMAC-SHA256(secret, "{id}.{timestamp}.{body}"))>`
+
+Register async or synchronous (`oauth.provision`) webhooks:
+
+```bash
+authnz webhooks add --url https://app.example.com/webhooks/authnz --events "user.created,security.token_theft"
+authnz webhooks add --url https://app.example.com/hooks/oauth-provision --events "oauth.provision" --sync --timeout-ms 2500
+```
+
+A synchronous `oauth.provision` hook can return `{"allow": false, "reason": "Domain restricted"}` to reject provisioning or `{"allow": true, "roles": ["developer"], "metadata": {"org": "acme"}}` to enrich the provisioned user.
+
+---
+
+## 5. First-Party SDKs & Native Bindings
+
+### TypeScript / Node.js ([`sdks/typescript`](../../sdks/typescript))
+
+```ts
+import { AuthNZClient, JWKSVerifier, expressRequireAuth } from "@l4s3r/authnz-sdk";
+
+const verifier = new JWKSVerifier("http://authnz:8000");
+const client = new AuthNZClient({ baseUrl: "http://authnz:8000" });
+
+app.get("/api/admin", expressRequireAuth({ verifier, client, requiredRole: "admin" }), (req, res) => {
+  res.json({ sub: req.authnz?.sub, roles: req.authnz?.roles });
+});
+```
+
+### Go ([`sdks/go`](../../sdks/go))
+
+```go
+verifier := authnz.NewJWKSVerifier("http://authnz:8000", 5*time.Minute)
+mux.Handle("/api/admin", authnz.RequireAuth(verifier, "admin")(adminHandler))
+```
+
+### Python v2.0 ([`auth_nz`](../../auth_nz))
+
+```python
+from fastapi import Depends, FastAPI
+from auth_nz import AuthNZClient, JWKSVerifier, require_auth, require_role
+
+verifier = JWKSVerifier("http://authnz:8000")
+client = AuthNZClient("http://authnz:8000")
+app = FastAPI()
+
+@app.get("/api/me")
+async def me(claims = Depends(require_auth(verifier, client))):
+    return {"sub": claims["sub"], "roles": claims.get("roles", [])}
+```
+
+### Embedded Native Libraries
+
+- **Rust (Axum)**: Embed `authnz_server::build_router(state)` directly inside your Axum router ([`crates/authnz-server`](../../crates/authnz-server)).
+- **Python (PyO3)**: [`bindings/python`](../../bindings/python) compiles `auth_nz._core` for zero-overhead password hashing, JWKS verification, TOTP, webhooks, and policy evaluation.
+- **Node.js (napi-rs)**: [`bindings/node`](../../bindings/node) (`@l4s3r/authnz`).
+- **WebAssembly / Edge (wasm-bindgen)**: [`bindings/wasm`](../../bindings/wasm) (`@l4s3r/authnz-wasm`, verify-only for Cloudflare Workers / Deno / browsers).

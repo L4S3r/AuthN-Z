@@ -1,15 +1,16 @@
 # Auth N&Z - Enterprise Identity, Authentication & Authorization Engine
 
+[![Rust](https://img.shields.io/badge/Rust-2021%20(Axum%20%2B%20SQLx)-orange.svg)](https://www.rust-lang.org/)
 [![PyPI Version](https://img.shields.io/pypi/v/l4s3r-authnz.svg)](https://pypi.org/project/l4s3r-authnz/)
 [![PyPI Downloads](https://img.shields.io/pypi/dm/l4s3r-authnz.svg)](https://pypi.org/project/l4s3r-authnz/)
 [![Python Version](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue.svg)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.100%2B-green.svg)](https://fastapi.tiangolo.com/)
 [![License](https://img.shields.io/badge/license-MIT-purple.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-62%20passed%20%28100%25%29-brightgreen.svg)]()
 
 > "I don't care if the user exists; I care if they are authorized to perform this specific action."
 
-**Auth N&Z** is a modular, production-grade, NIST-compliant Identity and Access Management (IAM) framework and multi-tenant authorization engine built with Python, FastAPI, and asynchronous SQLAlchemy 2.0 (`asyncpg`).
+**Auth N&Z** is a modular, production-grade, **language-agnostic** Identity and Access Management (IAM) engine written in **Rust** (`axum`, `sqlx`, `moka`, `redis`) with full v1 PostgreSQL/Redis/crypto compatibility, asymmetric EdDSA JWKS, reverse-proxy forward-auth, Standard Webhooks, polyglot SDKs (**TypeScript**, **Go**, **Python**), and native embedded bindings (**Rust**, **PyO3**, **napi-rs**, **WASM**).
+
+> Looking to integrate from **Node.js, Go, Python, Rust, Java, C#, PHP, Ruby, or Edge Workers**? Read the [Language-Agnostic Integration Guide](docs/integration/language-agnostic.md).
 
 ---
 
@@ -60,40 +61,27 @@
 
 ```
 Auth N&Z/
-├── adapter.py                # Unified configuration & adapter layer (configure_authnz, AuthNZ)
-├── models.py                 # SQLAlchemy 2.0 models & AuthNZUserMixin (BYOU pattern)
-├── config.py                 # Typed configuration via pydantic-settings
-├── exceptions.py             # RFC 7807 Problem Details error boundaries
-├── guards.py                 # Declarative FastAPI dependency guards
-├── metrics.py                # Prometheus metrics collection engine
-├── server.py                 # Lean FastAPI gateway entrypoint (88 lines)
-├── cli.py                    # Interactive administration CLI (authnz)
-├── policy_engine.py          # Declarative local engine & distributed caching
-├── opa_client.py             # Open Policy Agent async client with circuit breaker
-├── webauthn_service.py       # FIDO2 / WebAuthn passkey ceremony service
+├── Cargo.toml                # Rust workspace root
+├── crates/
+│   ├── authnz-core/          # Pure, #![forbid(unsafe_code)] crypto, JWT/JWKS, MFA, WebAuthn-compat, RBAC/ABAC, webhooks
+│   ├── authnz-store/         # SQLx PostgreSQL store + migrations, Redis L2/sessions/pub-sub, Moka L1 cache, MemoryStore
+│   ├── authnz-server/        # Embeddable Axum Router: 9 IAM routers + JWKS, RFC 7662 introspect, /authz/forward, /authz/check
+│   └── authnz-cli/           # Single `authnz` binary: serve, migrate, users, workspaces, policies, audit, keys rotate, clients, webhooks
+├── bindings/
+│   ├── python/               # PyO3 native extension (`auth_nz._core`) powering `l4s3r-authnz`
+│   ├── node/                 # napi-rs native addon (`@l4s3r/authnz`)
+│   └── wasm/                 # wasm-bindgen verify-only edge bindings (`@l4s3r/authnz-wasm`)
+├── sdks/
+│   ├── typescript/           # Zero-dependency TypeScript/Node SDK + Express/Fastify middleware
+│   └── go/                   # Zero-dependency Go stdlib SDK + net/http middleware
+├── auth_nz/                  # Python v2.0 package (`JWKSVerifier`, `AuthNZClient`, `remote_require_auth`, PyO3 core)
 ├── policies/
 │   ├── rules.json            # Declarative RBAC and ABAC rule definitions
+│   ├── routes.yaml           # Forward-auth route-to-permission/role/public mapping
 │   └── authnz.rego           # Open Policy Agent Rego policy suite
-├── api/
-│   ├── dependencies.py       # Shared singletons and dependency injection
-│   ├── schemas.py            # Pydantic v2 schemas
-│   ├── router.py             # Router factory (create_authnz_router) & aggregated gateway
-│   └── v1/
-│       ├── auth_router.py         # /auth (login, register, refresh, me, logout)
-│       ├── mfa_router.py          # /auth/mfa (setup, verify, disable, complete)
-│       ├── webauthn_router.py     # /auth/webauthn (passkeys & security keys)
-│       ├── device_trust_router.py # /auth/trusted-devices (CRUD & revocation)
-│       ├── workspace_router.py    # /workspaces (tenants, members, roles, switch)
-│       ├── team_router.py         # /team (legacy invitations & management)
-│       ├── oauth_router.py        # /auth/oauth (Google OIDC & GitHub OAuth)
-│       ├── audit_router.py        # /audit/logs & protected documents
-│       ├── notification_router.py # /notifications (in-app notification feed)
-│       ├── websocket_router.py    # /ws/workspaces/{id} real-time connection manager
-│       ├── health_router.py       # /health/live, /health/ready, /metrics
-│       ├── policy_router.py       # /admin/policies (inspect, reload, simulate)
-│       └── task_router.py         # /tasks (sprint deliverable board)
-└── examples/
-    └── task_tracker_app/     # Consumer showcase microservice
+├── deploy/proxies/           # Ready-to-use Caddy, Nginx, and Traefik forward-auth configs
+├── contract/                 # Frozen OpenAPI v1 spec, golden fixtures, black-box HTTP contract & interop test suite
+└── apps/tasktracker/         # Extracted TaskTracker domain showcase application
 ```
 
 ---
@@ -123,7 +111,22 @@ Auth N&Z/
 
 ## Quickstart
 
-### 1. Installation
+### 1. Run the Standalone Rust IAM Server (Any Language)
+
+```bash
+# Build & run with PostgreSQL + Redis (or pass --memory-store for instant zero-DB local testing)
+cargo run --bin authnz -- serve --memory-store
+
+# Or boot the full Docker Compose stack (Rust distroless image + Postgres 16 + Redis 7)
+docker compose up -d
+```
+
+Enable asymmetric Ed25519 signing for stateless downstream verification across any language:
+```bash
+JWT_USE_ED25519=true authnz serve
+```
+
+### 2. Python Package Installation (`l4s3r-authnz`)
 
 Install via PyPI:
 ```bash
