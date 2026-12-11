@@ -626,7 +626,7 @@ async def test_oauth21_m2m_and_enterprise_sso_discovery(contract_client):
     assert sso_del.status_code == 200
 
 
-async def test_openapi_v2_embedded_rego_and_admin_console(contract_client: AsyncClient):
+async def test_openapi_v2_embedded_rego_and_admin_console(contract_client):
     """
     Validates Item 6 live against Rust server (and Postgres 16 + Redis 7 in CI):
     - Live utoipa OpenAPI 3.1 spec on /openapi.json covering v2.1 routes
