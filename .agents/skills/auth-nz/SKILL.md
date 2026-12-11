@@ -11,7 +11,7 @@ description: >-
 - **Rust Standalone Binary & Workspace**: `authnz` ([`crates/authnz-core`](../../crates/authnz-core), [`crates/authnz-store`](../../crates/authnz-store), [`crates/authnz-server`](../../crates/authnz-server), [`crates/authnz-cli`](../../crates/authnz-cli))
 - **Language-Agnostic Surface**: EdDSA JWKS (`/.well-known/jwks.json`), OIDC Discovery (`/.well-known/openid-configuration`), RFC 7662 Introspection (`POST /oauth/introspect`), Reverse-Proxy Forward-Auth (`GET /authz/forward` + [`policies/routes.yaml`](../../policies/routes.yaml)), Authorization API (`POST /authz/check`, `POST /authz/check/batch`), Standard Webhooks + synchronous `oauth.provision`, async SMTP (`lettre`)
 - **Native Bindings**: PyO3 ([`bindings/python`](../../bindings/python) → `auth_nz._core`), napi-rs ([`bindings/node`](../../bindings/node)), verify-only WASM ([`bindings/wasm`](../../bindings/wasm)), C/C++/Universal FFI ([`bindings/c`](../../bindings/c))
-- **Polyglot SDKs**: TypeScript/Node ([`sdks/typescript`](../../sdks/typescript)), Go ([`sdks/go`](../../sdks/go)), Python v2.0 ([`auth_nz`](../../auth_nz), PyPI `l4s3r-authnz` v2.0.0), C# / .NET 8 ([`sdks/dotnet`](../../sdks/dotnet)), Java 17 / Spring Boot ([`sdks/java`](../../sdks/java)), PHP 8.2 / Laravel ([`sdks/php`](../../sdks/php)), Ruby 3.1 / Rack / Rails ([`sdks/ruby`](../../sdks/ruby))
+- **Polyglot SDKs**: Browser/React/Vue ([`sdks/client`](../../sdks/client) → `@l4s3r/authnz-client`), TypeScript/Node ([`sdks/typescript`](../../sdks/typescript)), Go ([`sdks/go`](../../sdks/go)), Python v2.0 ([`auth_nz`](../../auth_nz), PyPI `l4s3r-authnz` v2.0.0), C# / .NET 8 ([`sdks/dotnet`](../../sdks/dotnet)), Java 17 / Spring Boot ([`sdks/java`](../../sdks/java)), PHP 8.2 / Laravel ([`sdks/php`](../../sdks/php)), Ruby 3.1 / Rack / Rails ([`sdks/ruby`](../../sdks/ruby))
 - **Extracted Domain App**: TaskTracker ([`apps/tasktracker`](../../apps/tasktracker))
 - **Integration Guide**: [`docs/integration/language-agnostic.md`](../../docs/integration/language-agnostic.md)
 
@@ -56,6 +56,7 @@ description: >-
 | `crates/authnz-server/` | Embeddable Axum HTTP gateway & workers | `AppState`, `build_router()`, `EmailDispatcher`, `webhooks::spawn_outbox_worker()` |
 | `crates/authnz-cli/` | Single operator & server CLI binary (`authnz`) | `serve`, `migrate`, `users`, `workspaces`, `policies`, `audit`, `health`, `db`, `seed-admin`, `promote-admin`, `keys generate\|rotate`, `clients`, `webhooks` |
 | `auth_nz/` | Lean Python v2.0 PyPI package (`l4s3r-authnz`) | `JWKSVerifier`, `AuthNZClient`, `require_auth`, `require_role`, `require_permission`, `Base`, `AuthNZUserMixin`, `register_exception_handlers`, `auth_nz.core` (PyO3) |
+| `sdks/client/` | Zero-dependency Browser / React 18–19 / Vue 3 client SDK | `createAuthNZClient`, `AuthNZBrowserClient`, `AuthNZApiError`, `@l4s3r/authnz-client/react`, `@l4s3r/authnz-client/vue`, `@l4s3r/authnz-client/webauthn` |
 | `sdks/typescript/` | Zero-dependency Node.js/TS SDK | `JWKSVerifier`, `AuthNZClient`, `expressRequireAuth`, `fastifyRequireAuth`, `verifyStandardWebhook` |
 | `sdks/go/` | Zero-dependency Go stdlib SDK | `NewJWKSVerifier`, `Client`, `RequireAuth`, `ClaimsFromContext`, `VerifyStandardWebhook` |
 | `bindings/{python,node,wasm}/` | Native embedded libraries over `authnz-core` | PyO3 (`maturin`), napi-rs (`@l4s3r/authnz`), wasm-bindgen (`@l4s3r/authnz-wasm`) |
@@ -151,7 +152,8 @@ pytest -c contract/pytest.ini contract/tests -v
 pytest tests -v
 pytest apps/tasktracker/tests -v
 
-# TypeScript SDK & Go SDK tests
+# TypeScript SDKs & Go SDK tests
 node --test sdks/typescript/test/sdk.test.ts
+node --test sdks/client/test/client.unit.test.ts sdks/client/test/client.live.test.ts
 (cd sdks/go && go test -v ./...)
 ```

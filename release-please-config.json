@@ -61,6 +61,11 @@
         },
         {
           "type": "json",
+          "path": "sdks/client/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
           "path": "sdks/php/composer.json",
           "jsonpath": "$.version"
         },

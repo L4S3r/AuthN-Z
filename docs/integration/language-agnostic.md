@@ -143,6 +143,20 @@ $mw = new \L4s3r\AuthNZ\Middleware(new \L4s3r\AuthNZ\JwksVerifier('http://authnz
 use AuthNZ::RackMiddleware, verifier: AuthNZ::JwksVerifier.new("http://authnz:8000"), required_role: "viewer"
 ```
 
+### Frontend Browser / React 18–19 / Vue 3 ([`sdks/client`](../../sdks/client))
+
+Zero-dependency browser client (`@l4s3r/authnz-client`) with HttpOnly cookie mode, single-flight refresh deduplication (preventing token-family theft cascade on parallel 401 retries), `BroadcastChannel` cross-tab sync, 1-call WebAuthn Level 3 Passkeys, Magic Link/OTP, MFA, and Enterprise SSO Home Realm Discovery:
+
+```tsx
+import { createAuthNZClient } from "@l4s3r/authnz-client";
+import { AuthNZProvider, useAuth } from "@l4s3r/authnz-client/react";
+
+const authClient = createAuthNZClient({ baseUrl: "https://auth.example.com" });
+
+// React: wrap root in <AuthNZProvider client={authClient}> and call useAuth()
+// Vue 3: app.use(createAuthNZPlugin(authClient)) and call useAuth() from "@l4s3r/authnz-client/vue"
+```
+
 ### Embedded Native Libraries
 
 - **Rust (Axum)**: Embed `authnz_server::build_router(state)` directly inside your Axum router ([`crates/authnz-server`](../../crates/authnz-server)).

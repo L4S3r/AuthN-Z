@@ -1,0 +1,48 @@
+{
+  "name": "@l4s3r/authnz-client",
+  "version": "2.0.0",
+  "description": "Zero-dependency browser, React 18/19, and Vue 3 client SDK for Auth N&Z (auto-refresh, WebAuthn Level 3 Passkeys, Magic Link/OTP, MFA, Account Linking, Enterprise OIDC/SAML SSO, Workspaces).",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./webauthn": "./src/webauthn.ts",
+    "./react": "./src/react.ts",
+    "./vue": "./src/vue.ts"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0",
+    "vue": ">=3.3.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "vue": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/client.unit.test.ts test/client.live.test.ts",
+    "test:unit": "node --test test/client.unit.test.ts",
+    "test:live": "node --test test/client.live.test.ts"
+  },
+  "keywords": [
+    "authnz",
+    "authentication",
+    "iam",
+    "passkeys",
+    "webauthn",
+    "oauth",
+    "oidc",
+    "saml",
+    "mfa",
+    "react",
+    "vue"
+  ]
+}

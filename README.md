@@ -8,7 +8,7 @@
 
 > "I don't care if the user exists; I care if they are authorized to perform this specific action."
 
-**Auth N&Z v2.0** is a production-grade, **language-agnostic** Identity and Access Management (IAM) engine written in **Rust** (`axum`, `sqlx`, `moka`, `redis`, `lettre`) with full v1 PostgreSQL/Redis/crypto compatibility, asymmetric EdDSA JWKS, reverse-proxy forward-auth, RFC 7662 token introspection, Standard Webhooks, polyglot SDKs (**TypeScript**, **Go**, **Python**, **C# / .NET**, **Java / Spring Boot**, **PHP / Laravel**, **Ruby / Rails**), and native embedded libraries (**Rust Axum**, **PyO3**, **napi-rs**, **WASM**, **C/C++ FFI**).
+**Auth N&Z v2.0** is a production-grade, **language-agnostic** Identity and Access Management (IAM) engine written in **Rust** (`axum`, `sqlx`, `moka`, `redis`, `lettre`) with full v1 PostgreSQL/Redis/crypto compatibility, asymmetric EdDSA JWKS, reverse-proxy forward-auth, RFC 7662 token introspection, Standard Webhooks, polyglot backend SDKs (**TypeScript/Node**, **Go**, **Python**, **C# / .NET**, **Java / Spring Boot**, **PHP / Laravel**, **Ruby / Rails**), a zero-dependency frontend client SDK (**Browser / React 18–19 / Vue 3** `@l4s3r/authnz-client`), and native embedded libraries (**Rust Axum**, **PyO3**, **napi-rs**, **WASM**, **C/C++ FFI**).
 
 > Looking to integrate from **Node.js, Go, Python, Rust, Java, C#, PHP, Ruby, or Edge Workers**? Read the [Language-Agnostic Integration Guide](docs/integration/language-agnostic.md).
 
@@ -72,7 +72,8 @@ Auth N&Z/
 │   ├── wasm/                  # wasm-bindgen verify-only edge bindings (`@l4s3r/authnz-wasm`)
 │   └── c/                     # C / C++ / Universal FFI (`cdylib` + `staticlib` + `include/authnz.h`)
 ├── sdks/
-│   ├── typescript/            # Zero-dependency TypeScript/Node SDK + Express/Fastify middleware
+│   ├── client/                # Zero-dependency Browser / React 18–19 / Vue 3 client SDK (`@l4s3r/authnz-client`)
+│   ├── typescript/            # Zero-dependency TypeScript/Node backend SDK + Express/Fastify middleware
 │   ├── go/                    # Zero-dependency Go stdlib SDK + net/http middleware
 │   ├── dotnet/                # C# / .NET 8+ / ASP.NET Core SDK + middleware (`L4s3r.AuthNZ`)
 │   ├── java/                  # Zero-dependency Java 17+ / Spring Boot 3 SDK + Servlet filter

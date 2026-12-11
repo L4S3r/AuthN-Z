@@ -171,6 +171,7 @@ jobs:
               raise SystemExit("Timed out waiting for live JWKS hot-reload from CLI Redis Pub/Sub")
           PY
           node --test sdks/typescript/test/sdk.test.ts
+          node --test sdks/client/test/client.unit.test.ts sdks/client/test/client.live.test.ts
           pytest tests -v
           pytest apps/tasktracker/tests -v
           dotnet test sdks/dotnet/tests/L4s3r.AuthNZ.Tests/L4s3r.AuthNZ.Tests.csproj
