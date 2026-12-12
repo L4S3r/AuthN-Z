@@ -64,11 +64,20 @@ async def test_openid_discovery_jwks_and_cross_language_eddsa(contract_client):
         assert jwk["crv"] == "Ed25519"
         assert jwk["alg"] == "EdDSA"
 
-        # Cross-language verification #1: Python PyJWT + cryptography
+        # Cross-language verification #1: Python PyJWT + cryptography (enforcing iss & aud)
         pub_key = OKPAlgorithm.from_jwk(json.dumps(jwk))
-        decoded = pyjwt.decode(access_token, pub_key, algorithms=["EdDSA"])
+        decoded = pyjwt.decode(
+            access_token,
+            pub_key,
+            algorithms=["EdDSA"],
+            issuer=d["issuer"],
+            audience=d["issuer"],
+            options={"require": ["exp", "sub", "jti", "iat"]},
+        )
         assert decoded["sub"] == user_id
         assert decoded["type"] == "access"
+        assert decoded["iss"] == d["issuer"]
+        assert decoded["aud"] == d["issuer"]
 
         # Cross-language verification #2: Node.js native crypto Ed25519 JWK verify
         if shutil.which("node"):
@@ -284,10 +293,13 @@ async def test_admin_signing_key_endpoints_and_live_rotation(contract_client):
     assert pyjwt.get_unverified_header(fresh_token)["kid"] == rotated_kid
 
     new_jwk = next(k for k in jwks if k["kid"] == rotated_kid)
+    issuer = (await contract_client.get("/.well-known/openid-configuration")).json()["issuer"]
     decoded = pyjwt.decode(
         fresh_token,
         OKPAlgorithm.from_jwk(json.dumps(new_jwk)),
         algorithms=["EdDSA"],
+        issuer=issuer,
+        audience=issuer,
     )
     assert decoded["sub"] == user_id
 
@@ -558,7 +570,14 @@ async def test_oauth21_m2m_and_enterprise_sso_discovery(contract_client):
     jwks = (await contract_client.get("/.well-known/jwks.json")).json()["keys"]
     hdr = pyjwt.get_unverified_header(m2m_jwt)
     jwk = next(k for k in jwks if k["kid"] == hdr["kid"])
-    decoded = pyjwt.decode(m2m_jwt, OKPAlgorithm.from_jwk(json.dumps(jwk)), algorithms=["EdDSA"])
+    # No `audience` was requested, so the token carries the server's default audience (the issuer).
+    decoded = pyjwt.decode(
+        m2m_jwt,
+        OKPAlgorithm.from_jwk(json.dumps(jwk)),
+        algorithms=["EdDSA"],
+        issuer=disc["issuer"],
+        audience=disc["issuer"],
+    )
     assert decoded["sub"] == f"client:{cid}"
     assert decoded["token_use"] == "m2m"
 

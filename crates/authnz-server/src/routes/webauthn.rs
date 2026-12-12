@@ -137,44 +137,99 @@ fn ensure_webauthn_enabled(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Validate WebAuthn origin against explicit `WEBAUTHN_ALLOWED_ORIGINS` (including native
-/// `android:apk-key-hash:...` and `ios:bundle-id:...`), `FRONTEND_URL`, CORS origins, or RP ID domain.
+/// Validate WebAuthn origin using strict `url::Url` parsing (N9):
+/// - Native app origins (`android:apk-key-hash:...`, `ios:bundle-id:...`) are permitted ONLY via
+///   exact match against `WEBAUTHN_ALLOWED_ORIGINS`.
+/// - Web origins must parse cleanly with no embedded credentials, query, fragment, or non-root path,
+///   must use `https` in production (`http` on loopback hosts is allowed only outside production),
+///   and must match canonical `WEBAUTHN_ALLOWED_ORIGINS`, `FRONTEND_URL`, `CORS_ALLOWED_ORIGINS`,
+///   or the exact `WEBAUTHN_RP_ID` (or a subdomain thereof).
 fn verify_origin(state: &AppState, origin: &str) -> bool {
-    let trimmed = origin.trim().trim_end_matches('/');
+    verify_origin_for_config(&state.config, origin)
+}
+
+fn canonical_web_origin(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    let ser = parsed.origin().ascii_serialization();
+    if ser == "null" {
+        None
+    } else {
+        Some(ser)
+    }
+}
+
+pub(crate) fn verify_origin_for_config(config: &crate::config::AppConfig, origin: &str) -> bool {
+    let trimmed = origin.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if state
-        .config
+
+    // Native mobile app origins: exact match against explicit WEBAUTHN_ALLOWED_ORIGINS only.
+    if trimmed.starts_with("android:apk-key-hash:") || trimmed.starts_with("ios:bundle-id:") {
+        return config
+            .webauthn_allowed_origins
+            .iter()
+            .any(|o| o.trim() == trimmed);
+    }
+
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if (parsed.path() != "" && parsed.path() != "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host_lower = host.to_lowercase();
+    let is_loopback = matches!(
+        host_lower.as_str(),
+        "localhost" | "127.0.0.1" | "[::1]" | "::1"
+    );
+
+    match parsed.scheme() {
+        "https" => {}
+        "http" if !config.is_production() && is_loopback => {}
+        _ => return false,
+    }
+
+    let canonical = parsed.origin().ascii_serialization();
+    if canonical == "null" {
+        return false;
+    }
+
+    if config
         .webauthn_allowed_origins
         .iter()
-        .any(|o| o.trim_end_matches('/') == trimmed)
+        .filter_map(|o| canonical_web_origin(o))
+        .any(|o| o == canonical)
     {
         return true;
     }
-    if state.config.frontend_url.trim_end_matches('/') == trimmed {
+    if canonical_web_origin(&config.frontend_url).as_deref() == Some(canonical.as_str()) {
         return true;
     }
-    if state
-        .config
+    if config
         .cors_allowed_origins
         .iter()
-        .any(|o| o.trim_end_matches('/') == trimmed)
+        .filter_map(|o| canonical_web_origin(o))
+        .any(|o| o == canonical)
     {
         return true;
     }
-    if let Some(host) = trimmed
-        .split("://")
-        .nth(1)
-        .and_then(|s| s.split('/').next())
-        .and_then(|s| s.split(':').next())
-    {
-        let rp = state.config.webauthn_rp_id.as_str();
-        if host == rp || host.ends_with(&format!(".{rp}")) {
-            return true;
-        }
-    }
-    false
+
+    let rp = config.webauthn_rp_id.trim().to_lowercase();
+    !rp.is_empty() && (host_lower == rp || host_lower.ends_with(&format!(".{rp}")))
 }
 
 fn random_challenge() -> String {
@@ -803,21 +858,16 @@ async fn auth_verify(
     let uid_str = user.id.to_string();
     let mut claims = Map::new();
     claims.insert("roles".into(), json!(user.roles));
+    claims.insert("tv".into(), json!(user.token_version));
     let (access_token, refresh_token) = {
         let jwt = state.jwt.read().await;
-        (
-            jwt.create_access_token(
-                &uid_str,
-                Some(claims.clone()),
-                state.config.access_token_expire_minutes * 60,
-            )?,
-            jwt.create_refresh_token(
-                &uid_str,
-                Some(claims),
-                state.config.refresh_token_expire_days * 86400,
-                None,
-            )?,
-        )
+        jwt.create_token_pair(
+            &uid_str,
+            Some(claims),
+            state.config.access_token_expire_minutes * 60,
+            state.config.refresh_token_expire_days * 86400,
+            None,
+        )?
     };
     let session_id = state
         .cache

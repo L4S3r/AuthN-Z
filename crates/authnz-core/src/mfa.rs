@@ -66,6 +66,63 @@ impl MfaService {
         Ok(hotp_sha1(&secret_bytes, counter, TOTP_DIGITS))
     }
 
+    /// Verify a TOTP code against a Base32 secret at `unix_timestamp` with ±`tolerance_steps` windows,
+    /// returning the matched 30-second time step (for monotonic replay protection).
+    pub fn verify_totp_step_at(
+        &self,
+        secret_base32: &str,
+        code: &str,
+        unix_timestamp: u64,
+        tolerance_steps: u64,
+    ) -> Option<u64> {
+        let clean: String = code
+            .trim()
+            .chars()
+            .filter(|c| *c != ' ' && *c != '-')
+            .collect();
+        if clean.len() != TOTP_DIGITS as usize || !clean.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+
+        let Ok(secret_bytes) = decode_base32_flexible(secret_base32) else {
+            return None;
+        };
+
+        let center = unix_timestamp / TOTP_PERIOD_SECONDS;
+        let start = center.saturating_sub(tolerance_steps);
+        let end = center.saturating_add(tolerance_steps);
+
+        let mut matched_flag = 0u8;
+        let mut matched_step = 0u64;
+        for step in start..=end {
+            let expected = hotp_sha1(&secret_bytes, step, TOTP_DIGITS);
+            let is_eq = clean.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8();
+            if is_eq == 1 && matched_flag == 0 {
+                matched_step = step;
+            }
+            matched_flag |= is_eq;
+        }
+        if matched_flag == 1 {
+            Some(matched_step)
+        } else {
+            None
+        }
+    }
+
+    /// Verify a TOTP code against the current UTC time and return the matched 30-second step.
+    pub fn verify_totp_step_now(
+        &self,
+        secret_base32: &str,
+        code: &str,
+        tolerance_steps: u64,
+    ) -> Option<u64> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.verify_totp_step_at(secret_base32, code, now, tolerance_steps)
+    }
+
     /// Verify a TOTP code against a Base32 secret at `unix_timestamp` with ±`tolerance_steps` windows.
     pub fn verify_totp_at(
         &self,
@@ -74,38 +131,14 @@ impl MfaService {
         unix_timestamp: u64,
         tolerance_steps: u64,
     ) -> bool {
-        let clean: String = code
-            .trim()
-            .chars()
-            .filter(|c| *c != ' ' && *c != '-')
-            .collect();
-        if clean.len() != TOTP_DIGITS as usize || !clean.chars().all(|c| c.is_ascii_digit()) {
-            return false;
-        }
-
-        let Ok(secret_bytes) = decode_base32_flexible(secret_base32) else {
-            return false;
-        };
-
-        let center = unix_timestamp / TOTP_PERIOD_SECONDS;
-        let start = center.saturating_sub(tolerance_steps);
-        let end = center.saturating_add(tolerance_steps);
-
-        let mut matched = 0u8;
-        for step in start..=end {
-            let expected = hotp_sha1(&secret_bytes, step, TOTP_DIGITS);
-            matched |= clean.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8();
-        }
-        matched == 1
+        self.verify_totp_step_at(secret_base32, code, unix_timestamp, tolerance_steps)
+            .is_some()
     }
 
     /// Verify a TOTP code against the current system UTC time.
     pub fn verify_totp_now(&self, secret_base32: &str, code: &str, tolerance_steps: u64) -> bool {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        self.verify_totp_at(secret_base32, code, now, tolerance_steps)
+        self.verify_totp_step_now(secret_base32, code, tolerance_steps)
+            .is_some()
     }
 
     /// Generate `count` unique unambiguous alphanumeric recovery codes of length `code_length`.

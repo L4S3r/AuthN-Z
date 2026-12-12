@@ -226,7 +226,7 @@ async def test_core_iam_end_to_end_contract(db_contract_client: AsyncClient):
     )
     assert del_cred.status_code == 200
 
-    # 8. Workspaces CRUD + switch
+    # 8. Workspaces CRUD + switch + Wave 1 security invariants
     ws_create = await db_contract_client.post(
         "/workspaces",
         json={"name": f"Contract WS {suffix}", "slug": f"contract-ws-{suffix}"},
@@ -235,11 +235,33 @@ async def test_core_iam_end_to_end_contract(db_contract_client: AsyncClient):
     assert ws_create.status_code in (200, 201), ws_create.text
     ws_id = ws_create.json()["workspace"]["id"]
 
+    # Reject non-allowlisted invite roles (e.g. superadmin) and never leak invite_url to inviter
+    bad_inv = await db_contract_client.post(
+        f"/workspaces/{ws_id}/invite",
+        json={"email": f"invitee_{suffix}@example.com", "role": "superadmin"},
+        headers=headers,
+    )
+    assert bad_inv.status_code == 422, bad_inv.text
+
+    good_inv = await db_contract_client.post(
+        f"/workspaces/{ws_id}/invite",
+        json={"email": f"invitee_{suffix}@example.com", "role": "editor"},
+        headers=headers,
+    )
+    assert good_inv.status_code == 200, good_inv.text
+    assert "invite_url" not in good_inv.json()
+
     ws_switch = await db_contract_client.post(
         "/auth/workspaces/switch", json={"workspace_id": ws_id}, headers=headers
     )
     assert ws_switch.status_code == 200, ws_switch.text
     assert ws_switch.json()["active_workspace"]["id"] == ws_id
+    # Switching into a workspace where user is admin must NOT grant global admin role
+    sw_tok = ws_switch.json()["access_token"]
+    admin_check = await db_contract_client.get(
+        "/admin/policies", headers={"Authorization": f"Bearer {sw_tok}"}
+    )
+    assert admin_check.status_code == 403, admin_check.text
 
     # 9. Logout
     logout = await db_contract_client.post("/auth/logout", headers=headers)

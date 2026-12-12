@@ -89,6 +89,25 @@ impl RoutePolicySet {
             method_ok && path_matches(&r.path, path_only)
         })
     }
+
+    /// Validate that every route rule's `role` references a known role in the active role hierarchy.
+    pub fn validate_roles(
+        &self,
+        role_hierarchy: &std::collections::HashMap<String, i64>,
+    ) -> crate::Result<()> {
+        for rule in &self.rules {
+            if let Some(ref role) = rule.role {
+                let norm = role.trim().to_lowercase();
+                if !role_hierarchy.contains_key(&norm) {
+                    return Err(crate::AuthNZError::Policy(format!(
+                        "Route policy '{} {}' references unknown role '{role}'.",
+                        rule.method, rule.path
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -199,5 +218,19 @@ routes:
         assert_eq!(r4.permission.as_deref(), Some("documents:read"));
 
         assert!(set.match_route("GET", "/api/unknown").is_none());
+    }
+
+    #[test]
+    fn validates_route_roles_against_hierarchy() {
+        let engine = crate::DeclarativePolicyEngine::built_in_defaults();
+        let valid = RoutePolicySet::parse(
+            "routes:\n  - method: GET\n    path: /api/admin/*\n    role: admin\n",
+        );
+        assert!(valid.validate_roles(engine.role_hierarchy()).is_ok());
+
+        let typo = RoutePolicySet::parse(
+            "routes:\n  - method: GET\n    path: /api/admin/*\n    role: admn\n",
+        );
+        assert!(typo.validate_roles(engine.role_hierarchy()).is_err());
     }
 }

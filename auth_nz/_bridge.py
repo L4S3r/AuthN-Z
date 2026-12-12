@@ -3,6 +3,12 @@ Native Rust PyO3 Core Loader (auth_nz/_bridge.py)
 -------------------------------------------------
 Loads the compiled Rust extension (`auth_nz._core`) from either an installed
 wheel or the local package directory. Returns `None` if unavailable.
+
+Security note:
+  Because `_load_rust_core()` searches the `auth_nz` package directory for
+  `_core*.{so,pyd}` binaries next to this module, ensure the installed Python
+  `site-packages/auth_nz` directory is NOT writable by untrusted local users
+  (standard root/read-only deployment permissions, e.g. `0755`/`0644`).
 """
 
 from __future__ import annotations

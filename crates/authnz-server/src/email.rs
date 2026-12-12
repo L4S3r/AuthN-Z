@@ -254,6 +254,7 @@ impl EmailDispatcher {
         invited_by: String,
         role: String,
         invite_url: String,
+        invite_token: String,
     ) {
         let safe_ws = escape_html(&workspace_name);
         let safe_inviter = escape_html(&invited_by);
@@ -274,7 +275,7 @@ impl EmailDispatcher {
             to: recipient_email.clone(),
             subject: subject.clone(),
             purpose: "workspace_invite".to_string(),
-            token: None,
+            token: Some(invite_token),
             otp: None,
             url: Some(invite_url),
             text_body: text_body.clone(),

@@ -1,4 +1,4 @@
-use authnz_store::{CreateUserInput, NewAuditEvent, UpdateUserInput};
+use authnz_store::{CreateUserInput, NewAuditEvent};
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -88,7 +88,8 @@ struct InviteVerifyQuery {
 #[derive(Debug, Deserialize)]
 struct AcceptInviteRequest {
     token: String,
-    password: String,
+    #[serde(default)]
+    password: Option<String>,
     name: Option<String>,
 }
 
@@ -330,6 +331,15 @@ async fn invite_member(
     Path(workspace_id): Path<String>,
     ValidatedJson(req): ValidatedJson<WorkspaceInviteRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let clean_role = req.role.trim().to_lowercase();
+    if !matches!(clean_role.as_str(), "admin" | "editor" | "viewer") {
+        return Err(ApiError::validation(vec![json!({
+            "field": "body -> role",
+            "message": "Role must be one of: admin, editor, viewer.",
+            "type": "value_error"
+        })]));
+    }
+
     let ws = state
         .store
         .get_workspace(&workspace_id)
@@ -355,7 +365,7 @@ async fn invite_member(
             ws.id,
             &req.email,
             req.name.as_deref(),
-            &req.role,
+            &clean_role,
             &req.department,
             &principal.user.username,
             &invite_token,
@@ -374,13 +384,13 @@ async fn invite_member(
         ws.name.clone(),
         principal.user.username.clone(),
         member.role.clone(),
-        invite_url.clone(),
+        invite_url,
+        invite_token,
     );
 
     Ok(Json(json!({
         "status": "SUCCESS",
         "message": format!("Invitation notification dispatched to {} for {}.", req.email, ws.name),
-        "invite_url": invite_url,
         "member": member.to_json(),
     })))
 }
@@ -418,11 +428,6 @@ async fn accept_invite(
     headers: HeaderMap,
     ValidatedJson(req): ValidatedJson<AcceptInviteRequest>,
 ) -> Result<Response, ApiError> {
-    if req.password.len() < 8 {
-        return Err(ApiError::bad_request(
-            "Password must be at least 8 characters.",
-        ));
-    }
     let Some((invite, ws)) = state
         .store
         .get_workspace_invite_by_token(&req.token)
@@ -435,45 +440,39 @@ async fn accept_invite(
     if invite.expires_at.is_some_and(|exp| Utc::now() > exp) {
         return Err(ApiError::gone("This invitation link has expired."));
     }
-
-    let hashed_pw = state.hash_password_blocking(req.password).await?;
-    let clearance = match invite.role.as_str() {
-        "admin" => 3,
-        "editor" => 2,
-        _ => 1,
-    };
+    if !matches!(invite.role.as_str(), "admin" | "editor" | "viewer") {
+        return Err(ApiError::bad_request(
+            "Invitation contains an invalid workspace role.",
+        ));
+    }
 
     let user = if let Some(existing) = state.get_user_by_identifier_cached(&invite.email).await? {
-        let mut roles = existing.roles.clone();
-        if !roles.iter().any(|r| r == &invite.role) {
-            roles.push(invite.role.clone());
+        // Existing user: require caller to be authenticated as the invited email.
+        // Never overwrite password, never append workspace role to global `users.roles`,
+        // and never flip `is_active` from a workspace invite.
+        let principal = AuthPrincipal::from_headers(&headers, &state).await?;
+        if principal.user.id != existing.id
+            || !principal.user.email.eq_ignore_ascii_case(&invite.email)
+        {
+            return Err(ApiError::forbidden(
+                "You must be signed in as the invited email address to accept this invitation.",
+            ));
         }
-        let mut meta = existing.metadata.as_object().cloned().unwrap_or_default();
-        meta.insert("department".into(), json!(invite.department));
-        let cur_clear = meta.get("clearance").and_then(Value::as_i64).unwrap_or(1);
-        meta.insert("clearance".into(), json!(cur_clear.max(clearance)));
-        if let Some(ref name) = req.name {
-            meta.insert("name".into(), json!(name.trim()));
+        if !existing.is_active {
+            return Err(ApiError::unauthorized("User account is inactive."));
         }
-        state
-            .store
-            .update_user(
-                existing.id,
-                UpdateUserInput {
-                    hashed_password: Some(hashed_pw),
-                    roles: Some(roles),
-                    metadata: Some(Value::Object(meta)),
-                    is_active: Some(true),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        state.cache.invalidate_user_cache(existing.id, true).await;
-        state
-            .get_user_cached(existing.id)
-            .await?
-            .unwrap_or(existing)
+        existing
     } else {
+        let raw_password = req.password.as_deref().unwrap_or("");
+        if raw_password.len() < 8 {
+            return Err(ApiError::bad_request(
+                "Password must be at least 8 characters.",
+            ));
+        }
+        let hashed_pw = state
+            .hash_password_blocking(raw_password.to_string())
+            .await?;
+
         let base_uname: String = invite
             .email
             .split('@')
@@ -503,6 +502,8 @@ async fn accept_invite(
             base_uname
         };
 
+        // Keep workspace roles strictly in `workspace_members`; new invitees receive the
+        // default global `viewer` role and baseline clearance.
         let created = state
             .store
             .create_user(CreateUserInput {
@@ -510,43 +511,51 @@ async fn accept_invite(
                 email: invite.email.clone(),
                 hashed_password: hashed_pw,
                 is_active: true,
-                roles: vec![invite.role.clone()],
+                roles: vec!["viewer".to_string()],
                 metadata: json!({
                     "department": invite.department,
-                    "clearance": clearance,
+                    "clearance": 1,
                     "name": req.name.as_deref().or(invite.name.as_deref()),
                 }),
             })
             .await?;
+        let _ = state.store.mark_user_email_verified(created.id).await;
+        state.cache.invalidate_user_cache(created.id, true).await;
+        let created = state
+            .store
+            .get_user_by_id(created.id)
+            .await?
+            .unwrap_or(created);
         state.cache.cache_user(&created).await;
         created
     };
 
-    state
+    let accepted = state
         .store
         .accept_workspace_invite(&req.token, user.id)
         .await?;
+    if !accepted {
+        return Err(ApiError::not_found(
+            "Invitation token not found or already consumed.",
+        ));
+    }
 
     let uid_str = user.id.to_string();
     let ws_id_str = ws.id.to_string();
     let mut claims = Map::new();
     claims.insert("roles".into(), json!(user.roles));
+    claims.insert("tv".into(), json!(user.token_version));
     claims.insert("workspace_id".into(), json!(ws_id_str));
+    claims.insert("workspace_role".into(), json!(invite.role));
     let (at, rt) = {
         let jwt = state.jwt.read().await;
-        (
-            jwt.create_access_token(
-                &uid_str,
-                Some(claims.clone()),
-                state.config.access_token_expire_minutes * 60,
-            )?,
-            jwt.create_refresh_token(
-                &uid_str,
-                Some(claims),
-                state.config.refresh_token_expire_days * 86400,
-                None,
-            )?,
-        )
+        jwt.create_token_pair(
+            &uid_str,
+            Some(claims),
+            state.config.access_token_expire_minutes * 60,
+            state.config.refresh_token_expire_days * 86400,
+            None,
+        )?
     };
     let sid = state
         .cache
@@ -707,39 +716,37 @@ async fn switch_workspace(
             "viewer".into()
         }
     });
-    let mut roles = vec![workspace_role.clone()];
-    if is_super && !roles.iter().any(|r| r == "superadmin") {
-        roles.push("superadmin".to_string());
-    }
+    // Keep JWT `roles` strictly scoped to the user's global roles; workspace membership
+    // belongs exclusively in `workspace_id` + `workspace_role`.
+    let global_roles = principal.user.roles.clone();
 
     let uid_str = principal.user.id.to_string();
     let ws_id_str = ws.id.to_string();
     let mut claims = Map::new();
-    claims.insert("roles".into(), json!(roles));
+    claims.insert("roles".into(), json!(global_roles));
+    claims.insert("tv".into(), json!(principal.user.token_version));
     claims.insert("workspace_id".into(), json!(ws_id_str));
     claims.insert("workspace_role".into(), json!(workspace_role));
 
     let (at, rt) = {
         let jwt = state.jwt.read().await;
-        (
-            jwt.create_access_token(
-                &uid_str,
-                Some(claims.clone()),
-                state.config.access_token_expire_minutes * 60,
-            )?,
-            jwt.create_refresh_token(
-                &uid_str,
-                Some(claims),
-                state.config.refresh_token_expire_days * 86400,
-                None,
-            )?,
-        )
+        jwt.create_token_pair(
+            &uid_str,
+            Some(claims),
+            state.config.access_token_expire_minutes * 60,
+            state.config.refresh_token_expire_days * 86400,
+            None,
+        )?
     };
     let sid = state
         .cache
         .create_session(
             &uid_str,
-            json!({"roles": roles, "workspace_id": ws_id_str}),
+            json!({
+                "roles": global_roles,
+                "workspace_id": ws_id_str,
+                "workspace_role": workspace_role,
+            }),
             3600,
         )
         .await;

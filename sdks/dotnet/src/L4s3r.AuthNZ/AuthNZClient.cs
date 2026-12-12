@@ -10,8 +10,10 @@ public sealed class IntrospectResult
     [JsonPropertyName("active")] public bool Active { get; set; }
     [JsonPropertyName("sub")] public string? Sub { get; set; }
     [JsonPropertyName("jti")] public string? Jti { get; set; }
+    [JsonPropertyName("iss")] public string? Iss { get; set; }
     [JsonPropertyName("roles")] public List<string>? Roles { get; set; }
     [JsonPropertyName("workspace_id")] public string? WorkspaceId { get; set; }
+    [JsonPropertyName("workspace_role")] public string? WorkspaceRole { get; set; }
 }
 
 /// <summary>Async HTTP client for Auth N&amp;Z RFC 7662 introspection and <c>/authz/check</c>.</summary>
@@ -22,12 +24,20 @@ public sealed class AuthNZClient
     private readonly string? _clientSecret;
     private readonly HttpClient _http;
 
-    public AuthNZClient(string baseUrl, string? clientId = null, string? clientSecret = null, HttpClient? httpClient = null)
+    public AuthNZClient(
+        string baseUrl,
+        string? clientId = null,
+        string? clientSecret = null,
+        HttpClient? httpClient = null,
+        bool allowInsecureHttp = false)
     {
-        _baseUrl = baseUrl.TrimEnd('/');
+        _baseUrl = JwksVerifier.ValidateBaseUrl(baseUrl, allowInsecureHttp);
         _clientId = clientId;
         _clientSecret = clientSecret;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+        _http = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromSeconds(5),
+        };
     }
 
     public async Task<IntrospectResult> IntrospectAsync(string token, CancellationToken ct = default)

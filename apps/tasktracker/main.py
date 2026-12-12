@@ -30,6 +30,7 @@ logger = logging.getLogger("tasktracker.server")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    settings.validate_security()
     if not settings.is_production:
         try:
             engine = get_engine()
@@ -56,10 +57,17 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ALLOWED_ORIGINS,
-    allow_origin_regex=r"^https://(([a-zA-Z0-9_-]+\.)*l4s3r\.site|l4s3r-[a-zA-Z0-9_-]+\.vercel\.app)$",
+    allow_origin_regex=settings.CORS_ORIGIN_REGEX,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "Accept",
+        "X-CSRF-Token",
+        "X-Request-ID",
+        "If-None-Match",
+    ],
 )
 
 register_exception_handlers(app)

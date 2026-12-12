@@ -183,7 +183,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "authnz-cli"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "authnz-core",
  "authnz-server",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "authnz-core"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "authnz-py"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "authnz-core",
  "pyo3",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "authnz-server"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "authnz-core",
  "authnz-store",
@@ -270,10 +270,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "tokio",
  "tower",
  "tower-http",
  "tracing",
+ "url",
  "utoipa",
  "uuid",
  "x509-cert",
@@ -281,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "authnz-store"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "async-trait",
  "authnz-core",

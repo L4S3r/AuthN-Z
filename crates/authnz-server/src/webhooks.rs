@@ -84,9 +84,22 @@ pub async fn deliver_one(
         }
     };
 
+    if let Err(reason) = crate::ssrf::validate_outbound_url_syntax(
+        &endpoint.url,
+        state.config.is_production(),
+        state.config.allow_private_outbound_urls,
+    ) {
+        let next_attempt = Utc::now() + Duration::seconds(60);
+        let _ = state
+            .store
+            .mark_webhook_failed(item.id, item.attempts + 1, next_attempt, &reason)
+            .await;
+        return false;
+    }
+
     let timeout = std::time::Duration::from_millis(endpoint.timeout_ms.clamp(250, 30_000) as u64);
     let resp = state
-        .http_client
+        .outbound_http_client
         .post(&endpoint.url)
         .timeout(timeout)
         .header("Content-Type", "application/json")
@@ -205,8 +218,15 @@ pub async fn invoke_sync_oauth_provision(
         let sig = sign_webhook(&ep.signing_secret, &msg_id, ts, &body)?;
         let timeout = std::time::Duration::from_millis(ep.timeout_ms.clamp(250, 15_000) as u64);
 
+        crate::ssrf::validate_outbound_url_syntax(
+            &ep.url,
+            state.config.is_production(),
+            state.config.allow_private_outbound_urls,
+        )
+        .map_err(|e| AuthNZError::BadRequest(format!("Sync oauth.provision URL blocked: {e}")))?;
+
         let resp = state
-            .http_client
+            .outbound_http_client
             .post(&ep.url)
             .timeout(timeout)
             .header("Content-Type", "application/json")

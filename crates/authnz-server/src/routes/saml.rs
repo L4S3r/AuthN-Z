@@ -23,8 +23,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::{
-    cookies::append_auth_cookies, extractors::client_ip_from_headers, http_error::ApiError,
-    routes::oauth, AppState,
+    extractors::client_ip_from_headers,
+    http_error::ApiError,
+    routes::{auth::evaluate_login_or_mfa, oauth},
+    AppState,
 };
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -296,17 +298,32 @@ async fn saml_acs(
     );
 
     let provider_tag = format!("saml:{}", rec.slug);
+    let email_domain_authorized = email
+        .as_deref()
+        .and_then(|e| e.rsplit_once('@').map(|(_, d)| d.trim().to_lowercase()))
+        .is_some_and(|dom| {
+            rec.email_domains
+                .iter()
+                .any(|allowed| allowed.trim().eq_ignore_ascii_case(&dom))
+        });
+    let trusted_email_verified = email_domain_authorized
+        || rec
+            .attribute_mapping
+            .get("trusted_email_verified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     let profile = json!({
         "provider": provider_tag,
         "provider_user_id": verified.name_id,
         "email": email,
+        "email_verified": trusted_email_verified,
         "name": display_name,
         "picture": Value::Null,
     });
 
     let client_ip = client_ip_from_headers(&headers);
-    let (at, rt, payload, is_new) = oauth::provision_and_issue(&state, profile, &client_ip).await?;
-    state.metrics.record_auth_attempt("success", "saml");
+    let (user, is_new) = oauth::provision_sso_user(&state, profile, &client_ip).await?;
+    let outcome = evaluate_login_or_mfa(&state, &user, &headers, "saml").await?;
 
     let wants_json = headers
         .get(header::ACCEPT)
@@ -314,21 +331,17 @@ async fn saml_acs(
         .is_some_and(|a| a.contains("application/json"));
 
     if wants_json {
-        let mut resp = (StatusCode::OK, Json(payload)).into_response();
-        append_auth_cookies(resp.headers_mut(), &state.config, &headers, &at, Some(&rt));
-        return Ok(resp);
+        return Ok(oauth::build_sso_json_response(
+            &state, &headers, outcome, is_new,
+        ));
     }
 
-    let redirect_target = format!(
-        "{}/auth/callback?provider=saml:{}&is_new_user={}",
-        target_app.trim_end_matches('/'),
-        rec.slug,
-        is_new
-    );
-    let mut resp = StatusCode::FOUND.into_response();
-    if let Ok(loc) = HeaderValue::from_str(&redirect_target) {
-        resp.headers_mut().insert(header::LOCATION, loc);
-    }
-    append_auth_cookies(resp.headers_mut(), &state.config, &headers, &at, Some(&rt));
-    Ok(resp)
+    Ok(oauth::build_sso_redirect_response(
+        &state,
+        &headers,
+        &target_app,
+        &provider_tag,
+        outcome,
+        is_new,
+    ))
 }

@@ -28,6 +28,27 @@ pub trait IdentityStore: Send + Sync {
         role: Option<&str>,
     ) -> Result<Vec<UserRecord>>;
     async fn mark_user_email_verified(&self, user_id: Uuid) -> Result<bool>;
+    /// Atomically bump `tokens_valid_after = NOW()` and increment `token_version` so all
+    /// previously issued access and refresh tokens for `user_id` are immediately invalidated.
+    async fn revoke_all_user_tokens(&self, user_id: Uuid) -> Result<(DateTime<Utc>, i64)>;
+    /// Atomically advance `mfa_last_totp_step` if `step > previous`; returns `false` on replay.
+    async fn record_mfa_totp_step(&self, user_id: Uuid, step: i64) -> Result<bool>;
+    /// Clear `mfa_last_totp_step` (on MFA disable or fresh re-enrollment).
+    async fn reset_mfa_totp_step(&self, user_id: Uuid) -> Result<()>;
+    /// Replace all stored MFA backup code hashes for `user_id` atomically.
+    async fn replace_mfa_backup_codes(&self, user_id: Uuid, code_hashes: &[String]) -> Result<()>;
+    /// Atomically backfill legacy `users.metadata.backup_codes` into `user_mfa_backup_codes`
+    /// and remove the legacy metadata key in a single transaction/lock (N7).
+    /// Returns `true` iff this call performed the one-time migration.
+    async fn migrate_legacy_mfa_backup_codes(
+        &self,
+        user_id: Uuid,
+        code_hashes: &[String],
+    ) -> Result<bool>;
+    /// Atomically delete one matching MFA backup code hash for `user_id`; returns `true` iff consumed.
+    async fn consume_mfa_backup_code(&self, user_id: Uuid, code_hash: &str) -> Result<bool>;
+    /// Count remaining single-use backup codes stored in `user_mfa_backup_codes` for `user_id`.
+    async fn count_mfa_backup_codes(&self, user_id: Uuid) -> Result<usize>;
 
     // --- Email Verification, Magic Link & Email OTP Tokens ---
     async fn create_verification_token(

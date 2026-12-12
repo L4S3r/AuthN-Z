@@ -32,11 +32,31 @@ assertTrue(str_starts_with($sig, 'v1,'), 'signature prefix');
 assertTrue(WebhookVerifier::verify($secret, $msgId, $ts, $body, $sig, 300, $ts + 10), 'valid webhook');
 assertTrue(!WebhookVerifier::verify($secret, $msgId, $ts, $body, $sig, 300, $ts + 500), 'expired webhook');
 assertTrue(!WebhookVerifier::verify($secret, $msgId, $ts, '{"tampered":true}', $sig, 300, $ts), 'tampered webhook');
+assertTrue(!WebhookVerifier::verify($secret, $msgId, $ts, $body, $sig, 0, $ts + 999), 'tolerance 0 defaults to 300s');
+assertTrue(WebhookVerifier::verify($secret, 'msg_php_replay', $ts, $body, WebhookVerifier::sign($secret, 'msg_php_replay', $ts, $body), 300, $ts + 5, [WebhookVerifier::class, 'recordMessageId']), 'first replay check passes');
+assertTrue(!WebhookVerifier::verify($secret, 'msg_php_replay', $ts, $body, WebhookVerifier::sign($secret, 'msg_php_replay', $ts, $body), 300, $ts + 6, [WebhookVerifier::class, 'recordMessageId']), 'duplicate webhook rejected');
 
-// 2. Role hierarchy
-$claims = new Claims('u-1', 0, 9999999999, 'j1', 'access', null, ['developer'], null);
+$rejectedHttp = false;
+try {
+    new JwksVerifier('http://auth.remote.example');
+} catch (\InvalidArgumentException $e) {
+    $rejectedHttp = true;
+}
+assertTrue($rejectedHttp, 'non-loopback http rejected by default');
+new JwksVerifier('http://localhost:8000');
+new JwksVerifier('http://auth.remote.example', allowInsecureHttp: true);
+
+// 2. Role hierarchy (fail-closed + workspace isolation)
+$claims = new Claims('u-1', 0, 9999999999, 'j1', 'access', null, ['developer'], 'ws-1', 'admin');
 assertTrue($claims->hasRole('viewer'), 'developer >= viewer');
 assertTrue(!$claims->hasRole('admin'), 'developer < admin');
+assertTrue(!$claims->hasRole('admn'), 'unknown required role fails closed');
+assertTrue(!(new Claims('u-s', 0, 9999999999, 'j2', 'access', null, ['superadmin'], null))->hasRole('admn'), 'superadmin unknown role denied');
+assertTrue(!(new Claims('u-g', 0, 9999999999, 'j3', 'access', null, ['guest'], null))->hasRole('viewer'), 'unknown caller role denied');
+assertTrue($claims->hasWorkspaceRole('ws-1', 'admin'), 'workspace admin on ws-1');
+assertTrue(!$claims->hasWorkspaceRole('ws-2', 'viewer'), 'workspace role isolated to ws-1');
+assertTrue(!$claims->hasWorkspaceRole('ws-1', 'admn'), 'unknown workspace role denied');
+assertTrue((new Claims('u-s', 0, 9999999999, 'j2', 'access', null, ['superadmin'], null))->hasWorkspaceRole('ws-2', 'admin'), 'superadmin overrides workspace');
 
 // 3. Optional live Rust server test
 $baseUrl = getenv('AUTHNZ_BASE_URL');

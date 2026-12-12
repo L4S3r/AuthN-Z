@@ -18,14 +18,21 @@ public final class AuthNZClient {
     private final HttpClient http;
 
     public AuthNZClient(String baseUrl) {
-        this(baseUrl, null, null);
+        this(baseUrl, null, null, false);
     }
 
     public AuthNZClient(String baseUrl, String clientId, String clientSecret) {
-        this.baseUrl = baseUrl.replaceAll("/+$", "");
+        this(baseUrl, clientId, clientSecret, false);
+    }
+
+    public AuthNZClient(String baseUrl, String clientId, String clientSecret, boolean allowInsecureHttp) {
+        this.baseUrl = JwksVerifier.validateBaseUrl(baseUrl, allowInsecureHttp);
         this.clientId = clientId;
         this.clientSecret = clientSecret;
-        this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        this.http = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(5))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .build();
     }
 
     public Map<String, Object> introspect(String token) throws Exception {

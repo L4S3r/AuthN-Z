@@ -11,6 +11,7 @@ class TeamInviteRequest(BaseModel):
     name: Optional[str] = None
     role: Optional[str] = "viewer"
     department: Optional[str] = "General"
+    workspace_id: Optional[str] = None
     provision_password: Optional[str] = None
 
 
@@ -25,7 +26,7 @@ class TaskCreateRequest(BaseModel):
     description: Optional[str] = ""
     status: Optional[str] = "todo"
     priority: Optional[str] = "medium"
-    workspace_id: Optional[str] = "ws_default"
+    workspace_id: Optional[str] = None
     assignee_email: Optional[str] = None
     assignee_name: Optional[str] = None
     assignees: Optional[List[Dict[str, Any]]] = None
@@ -38,7 +39,6 @@ class TaskUpdateRequest(BaseModel):
     description: Optional[str] = None
     status: Optional[str] = None
     priority: Optional[str] = None
-    workspace_id: Optional[str] = None
     assignee_email: Optional[str] = None
     assignee_name: Optional[str] = None
     assignees: Optional[List[Dict[str, Any]]] = None

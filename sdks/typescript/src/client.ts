@@ -1,13 +1,18 @@
+import { validateBaseUrl } from "./jwks.ts";
+
 export interface IntrospectResult {
   active: boolean;
   sub?: string;
   jti?: string;
   iat?: number;
   exp?: number;
+  iss?: string;
+  aud?: string | string[];
   token_type?: string;
   family_id?: string | null;
   roles?: string[];
   workspace_id?: string | null;
+  workspace_role?: string | null;
 }
 
 export interface AuthzCheckInput {
@@ -23,6 +28,8 @@ export interface AuthNZClientOptions {
   baseUrl: string;
   clientId?: string;
   clientSecret?: string;
+  /** Allow plain `http://` for non-loopback hosts (default `false`; loopback is always allowed). */
+  allowInsecureHttp?: boolean;
 }
 
 /** Zero-dependency async HTTP client for the Auth N&Z standalone service. */
@@ -32,7 +39,7 @@ export class AuthNZClient {
   private readonly clientSecret?: string;
 
   constructor(options: AuthNZClientOptions) {
-    this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.baseUrl = validateBaseUrl(options.baseUrl, Boolean(options.allowInsecureHttp));
     this.clientId = options.clientId;
     this.clientSecret = options.clientSecret;
   }

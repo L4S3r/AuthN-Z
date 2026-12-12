@@ -101,17 +101,38 @@ async fn reload_policies(
         match std::fs::read_to_string(&state.config.policy_file_path) {
             Ok(raw) => match DeclarativePolicyEngine::from_json_str(&raw) {
                 Ok(eng) => (eng, true),
-                Err(_) => (DeclarativePolicyEngine::built_in_defaults(), false),
+                Err(e) => {
+                    return Err(ApiError::bad_request(format!(
+                        "Failed to validate policy file '{}': {e}",
+                        state.config.policy_file_path
+                    )));
+                }
             },
             Err(_) => (DeclarativePolicyEngine::built_in_defaults(), false),
+        };
+
+    let new_route_policies =
+        if let Ok(raw_routes) = std::fs::read_to_string(&state.config.route_policy_file_path) {
+            let parsed = RoutePolicySet::parse(&raw_routes);
+            parsed
+                .validate_roles(new_engine.role_hierarchy())
+                .map_err(|e| {
+                    ApiError::bad_request(format!(
+                        "Failed to validate route policy file '{}': {e}",
+                        state.config.route_policy_file_path
+                    ))
+                })?;
+            Some(parsed)
+        } else {
+            None
         };
 
     let policy_hash = new_engine.policy_hash().to_string();
     let abac_count = new_engine.abac_rules().len();
     *state.policy_engine.write().await = new_engine;
 
-    if let Ok(raw_routes) = std::fs::read_to_string(&state.config.route_policy_file_path) {
-        *state.route_policies.write().await = RoutePolicySet::parse(&raw_routes);
+    if let Some(rp) = new_route_policies {
+        *state.route_policies.write().await = rp;
     }
     let rego_status = state.reload_rego_policy().await;
     state.cache.invalidate_policy_cache().await;

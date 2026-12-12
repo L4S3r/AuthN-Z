@@ -9,7 +9,11 @@ public sealed class AuthNZMiddlewareOptions
 {
     public required JwksVerifier Verifier { get; init; }
     public AuthNZClient? Client { get; init; }
+    public bool Introspect { get; init; }
     public string? RequiredRole { get; init; }
+    public string? RequiredWorkspaceRole { get; init; }
+    public Func<HttpRequest, string?>? WorkspaceIdResolver { get; init; }
+    public Action<HttpContext, Exception>? OnAuthError { get; init; }
 }
 
 /// <summary>ASP.NET Core middleware validating Auth N&amp;Z EdDSA tokens and emitting RFC 7807 errors.</summary>
@@ -22,6 +26,13 @@ public sealed class AuthNZMiddleware
 
     public AuthNZMiddleware(RequestDelegate next, AuthNZMiddlewareOptions options)
     {
+        if (options.Introspect && options.Client is null)
+            throw new ArgumentException("Introspect=true requires a configured AuthNZClient.", nameof(options));
+        if (!string.IsNullOrEmpty(options.RequiredRole) && !AuthNZClaims.IsKnownRole(options.RequiredRole))
+            throw new ArgumentException($"Unknown RequiredRole '{options.RequiredRole}'.", nameof(options));
+        if (!string.IsNullOrEmpty(options.RequiredWorkspaceRole) && !AuthNZClaims.IsKnownWorkspaceRole(options.RequiredWorkspaceRole))
+            throw new ArgumentException($"Unknown RequiredWorkspaceRole '{options.RequiredWorkspaceRole}'.", nameof(options));
+
         _next = next;
         _options = options;
     }
@@ -42,7 +53,8 @@ public sealed class AuthNZMiddleware
         }
         catch (Exception ex)
         {
-            await WriteProblemAsync(context, StatusCodes.Status401Unauthorized, "INVALID_TOKEN", "Unauthorized", ex.Message);
+            _options.OnAuthError?.Invoke(context, ex);
+            await WriteProblemAsync(context, StatusCodes.Status401Unauthorized, "INVALID_TOKEN", "Unauthorized", "Invalid or expired token.");
             return;
         }
 
@@ -62,9 +74,29 @@ public sealed class AuthNZMiddleware
             return;
         }
 
+        if (!string.IsNullOrEmpty(_options.RequiredWorkspaceRole))
+        {
+            var targetWs = _options.WorkspaceIdResolver?.Invoke(context.Request);
+            if (string.IsNullOrWhiteSpace(targetWs) || !claims.HasWorkspaceRole(targetWs, _options.RequiredWorkspaceRole))
+            {
+                await WriteProblemAsync(
+                    context,
+                    StatusCodes.Status403Forbidden,
+                    "FORBIDDEN",
+                    "Forbidden",
+                    $"Missing required workspace role '{_options.RequiredWorkspaceRole}'."
+                );
+                return;
+            }
+        }
+
         context.Items[ClaimsItemKey] = claims;
         var identityClaims = new List<Claim> { new(ClaimTypes.NameIdentifier, claims.Sub) };
         identityClaims.AddRange(claims.Roles.Select(r => new Claim(ClaimTypes.Role, r)));
+        if (!string.IsNullOrEmpty(claims.WorkspaceId))
+            identityClaims.Add(new Claim("workspace_id", claims.WorkspaceId));
+        if (!string.IsNullOrEmpty(claims.WorkspaceRole))
+            identityClaims.Add(new Claim("workspace_role", claims.WorkspaceRole));
         context.User = new ClaimsPrincipal(new ClaimsIdentity(identityClaims, "AuthNZ"));
 
         await _next(context);

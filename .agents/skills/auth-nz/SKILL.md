@@ -52,10 +52,10 @@ description: >-
 | Path | Responsibility | Key Exports / Commands |
 | :--- | :--- | :--- |
 | `crates/authnz-core/` | Pure, zero-`unsafe` IAM cryptography & policy engine | `PasswordHasher`, `JwtService`, `MfaService`, `DeclarativePolicyEngine`, `RoutePolicySet`, `crypto_box`, `webhook`, `webauthn_compat` |
-| `crates/authnz-store/` | Persistence, migrations & multi-tier caching | `PostgresStore`, `MemoryStore`, `EphemeralStore` (Moka L1 + Redis L2/PubSub), `migrations/0001_baseline.sql`, `migrations/0002_v2_language_agnostic.sql` |
+| `crates/authnz-store/` | Persistence, migrations & multi-tier caching | `PostgresStore`, `MemoryStore`, `EphemeralStore` (Moka L1 + Redis L2/PubSub, fail-closed revocation, bounded rate limits), `migrations/0001_baseline.sql`..`0006_security_hardening.sql` |
 | `crates/authnz-server/` | Embeddable Axum HTTP gateway, embedded `regorus` Rego v1 engine, live `utoipa` OpenAPI 3.1, & zero-CDN Admin Console (`/admin/ui`) | `AppState`, `build_router()`, `EmbeddedRegoEngine`, `build_openapi_spec()`, `EmailDispatcher`, `webhooks::spawn_outbox_worker()` |
 | `crates/authnz-cli/` | Single operator & server CLI binary (`authnz`) | `serve`, `migrate`, `users`, `workspaces`, `policies`, `audit`, `health`, `db`, `seed-admin`, `promote-admin`, `keys generate\|rotate`, `clients`, `webhooks` |
-| `auth_nz/` | Lean Python v2.0 PyPI package (`l4s3r-authnz`) | `JWKSVerifier`, `AuthNZClient`, `require_auth`, `require_role`, `require_permission`, `Base`, `AuthNZUserMixin`, `register_exception_handlers`, `auth_nz.core` (PyO3) |
+| `auth_nz/` | Lean Python v2.0 PyPI package (`l4s3r-authnz`) | `JWKSVerifier`, `AuthNZClient`, `WebhookReplayCache`, `require_auth`, `require_role`, `require_workspace_role`, `require_permission`, `Base`, `AuthNZUserMixin`, `register_exception_handlers`, `auth_nz.core` (PyO3) |
 | `sdks/client/` | Zero-dependency Browser / React 18–19 / Vue 3 client SDK | `createAuthNZClient`, `AuthNZBrowserClient`, `AuthNZApiError`, `@l4s3r/authnz-client/react`, `@l4s3r/authnz-client/vue`, `@l4s3r/authnz-client/webauthn` |
 | `sdks/typescript/` | Zero-dependency Node.js/TS SDK | `JWKSVerifier`, `AuthNZClient`, `expressRequireAuth`, `fastifyRequireAuth`, `verifyStandardWebhook` |
 | `sdks/go/` | Zero-dependency Go stdlib SDK | `NewJWKSVerifier`, `Client`, `RequireAuth`, `ClaimsFromContext`, `VerifyStandardWebhook` |
@@ -80,8 +80,8 @@ from auth_nz import (
     require_role,
 )
 
-verifier = JWKSVerifier("http://authnz:8000")
-client = AuthNZClient("http://authnz:8000")
+verifier = JWKSVerifier("https://auth.example.com", issuer="https://auth.example.com", audience="https://api.example.com")
+client = AuthNZClient("https://auth.example.com")
 
 app = FastAPI(title="Resource Microservice")
 register_exception_handlers(app)
@@ -117,8 +117,8 @@ class User(Base, AuthNZUserMixin):
 ### Recipe 3: Operator CLI (`authnz`)
 
 ```bash
-# Run locally with in-memory store (zero DB setup)
-JWT_USE_ED25519=true authnz serve --memory-store
+# Run locally with in-memory store (zero DB setup; Ed25519 & Argon2id enabled by default)
+authnz serve --memory-store
 
 # Production setup
 authnz migrate

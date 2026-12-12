@@ -17,8 +17,8 @@
 ## Key Capabilities
 
 ### 1. Authentication (AuthN)
-- **Dual-Engine Password Hashing:** Argon2id (OWASP recommended) & Bcrypt with transparent zero-downtime rehash migration on login.
-- **Asymmetric EdDSA (Ed25519) + Legacy HS256 JWTs:** Published via `GET /.well-known/jwks.json` and `GET /.well-known/openid-configuration`, with AES-256-GCM encrypted key persistence (`signing_keys`), zero-downtime live hot-reload (`POST /admin/keys/rotate` / `authnz keys rotate` + Redis Pub/Sub cluster sync), and `JWT_LEGACY_HS256_ACCEPT_UNTIL` migration window.
+- **Dual-Engine Password Hashing:** Argon2id (default, OWASP recommended) & Bcrypt (`<= 72`-byte guard) with transparent zero-downtime rehash migration on login.
+- **Asymmetric EdDSA (Ed25519) + Legacy HS256 JWTs:** Enabled by default (`JWT_USE_ED25519=true`) with `iss`/`aud` claims, published via `GET /.well-known/jwks.json` and `GET /.well-known/openid-configuration`, AES-256-GCM encrypted key persistence (`signing_keys`), zero-downtime live hot-reload (`POST /admin/keys/rotate` / `authnz keys rotate` + Redis Pub/Sub cluster sync), and opt-in `JWT_LEGACY_HS256_ACCEPT_UNTIL` migration window.
 - **Stateless Token Families & Theft Cascade:** Automatic refresh token rotation with instant family-wide cascade revocation on replay/theft.
 - **Stateful Redis Distributed Sessions:** Sub-millisecond session validation and remote multi-device logout (`logout_all_devices`).
 - **Email Verification, Passwordless Magic Link & 6-Digit OTP:** Optional login verification enforcement (`REQUIRE_EMAIL_VERIFICATION`), anti-enumeration magic link + OTP login with brute-force lockouts and MFA preservation, and normalized multi-provider Account Linking (`/auth/identities`).
@@ -47,7 +47,7 @@
 - **Multi-Tier L1/L2 Caching:** Moka in-process L1 cache + Redis L2 cache with cluster-wide Pub/Sub invalidation.
 - **HTTP Conditional 304 Fast-Path:** Deterministic weak ETag (`W/"..."`) and `Cache-Control` negotiation on `/auth/me`, `/auth/webauthn/credentials`, and `/auth/trusted-devices`.
 - **Prometheus Metrics (`GET /metrics`) & Health Probes (`GET /health/live`, `GET /health/ready`, `GET /health`).**
-- **Live OpenAPI 3.1 (`utoipa`), Swagger UI & Built-In Admin Console:** Live compile-time OpenAPI 3.1 at `GET /openapi.json`, interactive Swagger UI at `GET /docs`, and a zero-CDN, CSP-hardened self-hosted Admin Console at `GET /admin/ui` (manage users, JWKS rotation, OIDC/SAML SSO providers, M2M service clients, webhooks, Rego policy simulator, and audit logs).
+- **Live OpenAPI 3.1 (`utoipa`), Vendored Swagger UI & Built-In Admin Console:** Live compile-time OpenAPI 3.1 at `GET /openapi.json`, zero-CDN vendored Swagger UI at `GET /docs` (disabled by default in production via `DOCS_ENABLED=false`; `script-src 'self'` CSP when enabled), and a zero-CDN, CSP-hardened self-hosted Admin Console at `GET /admin/ui` (manage users, JWKS rotation, OIDC/SAML SSO providers, M2M service clients, webhooks, Rego policy simulator, and audit logs).
 - **Tamper-Evident Audit Logging:** Queryable security audit log with severity filtering (`GET /audit/logs`, `GET /workspaces/{id}/audit-logs`).
 
 ![Observability & Telemetry Architecture](assets/observability_telemetry_architecture.jpg)
@@ -107,7 +107,7 @@ Auth N&Z/
 ### 1. Run Standalone Locally (Zero External Dependencies)
 
 ```bash
-JWT_USE_ED25519=true cargo run --bin authnz -- serve --memory-store
+cargo run --bin authnz -- serve --memory-store
 ```
 
 Interactive Swagger docs: **http://localhost:8000/docs**  
@@ -127,7 +127,16 @@ cargo run --bin authnz -- serve
 
 ### 3. Docker Compose Stack (Distroless Rust Image + Postgres 16 + Redis 7)
 
+Generate required secrets in `.env` first (`docker-compose.yml` fails fast if `AUTHNZ_KEY_ENCRYPTION_KEY`, `POSTGRES_PASSWORD`, or `REDIS_PASSWORD` is unset, and binds Postgres/Redis ports to `127.0.0.1` only):
+
 ```bash
+# Generate required secrets into .env
+cat <<EOF > .env
+AUTHNZ_KEY_ENCRYPTION_KEY=$(openssl rand -hex 32)
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+REDIS_PASSWORD=$(openssl rand -hex 24)
+EOF
+
 # Start core stack (authnz + postgres + redis)
 docker compose up -d
 
@@ -142,6 +151,11 @@ docker compose exec authnz authnz db stats
 docker compose logs -f authnz
 docker compose down -v
 ```
+
+> **Production Upgrade & Migration Notes (v2.1+):**
+> - **Pre-deploy migration required:** Auto-migrations are disabled when `ENVIRONMENT=production`. Run `authnz migrate` **before** rolling out v2.1+ so `0006_security_hardening.sql` (`tokens_valid_after`, `token_version`, `mfa_last_totp_step`, `user_mfa_backup_codes`) is applied prior to startup; otherwise user queries selecting those columns will fail.
+> - **SAML & OAuth JIT verification:** Unverified new-user SSO sign-up is rejected by default (`OAUTH_ALLOW_UNVERIFIED_SIGNUP=false`, returning `403 EMAIL_NOT_VERIFIED`). For SAML 2.0 providers, ensure authorized corporate domains are listed in `email_domains` (or set `attribute_mapping.trusted_email_verified: true` for trusted IdPs).
+> - **Outbound SSRF protection:** Admin-configured webhooks and dynamic OIDC endpoints block private, loopback, link-local/IMDS, and redirect targets by default (`ALLOW_PRIVATE_OUTBOUND_URLS=false` outside `testing`). Set `ALLOW_PRIVATE_OUTBOUND_URLS=true` only when connecting to internal VPC services.
 
 ---
 

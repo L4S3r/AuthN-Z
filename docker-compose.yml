@@ -3,8 +3,12 @@
 # =============================================================================
 # Starts:
 #   - authnz (Rust Axum gateway + EdDSA JWKS + Forward-Auth + Standard Webhooks)
-#   - postgres (PostgreSQL 16)
-#   - redis (Redis 7 sessions, L2 profile/policy caches, pub/sub invalidation)
+#   - postgres (PostgreSQL 16 — loopback-bound)
+#   - redis (Redis 7 — password-protected, loopback-bound)
+# Required `.env` secrets (generate with `openssl rand -hex 32`):
+#   AUTHNZ_KEY_ENCRYPTION_KEY=<64-hex-chars>
+#   POSTGRES_PASSWORD=<random-secret>
+#   REDIS_PASSWORD=<random-secret>
 # Optional profiles:
 #   docker compose --profile opa up -d     (starts OPA sidecar)
 #   docker compose --profile proxy up -d   (starts Caddy forward-auth gateway)
@@ -24,14 +28,14 @@ services:
       - AUTHNZ_HOST=0.0.0.0
       - AUTHNZ_PORT=8000
       - AUTHNZ_ISSUER_URL=${AUTHNZ_ISSUER_URL:-http://localhost:8000}
-      - DATABASE_URL=postgres://${POSTGRES_USER:-authnz_app}:${POSTGRES_PASSWORD:-password123}@postgres:5432/${POSTGRES_DB:-authnz}
+      - DATABASE_URL=postgres://${POSTGRES_USER:-authnz_app}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-authnz}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
-      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
       - REQUIRE_REDIS=${REQUIRE_REDIS:-true}
       - JWT_USE_ED25519=${JWT_USE_ED25519:-true}
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-9d4e5f6a7b8c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e}
-      - AUTHNZ_KEY_ENCRYPTION_KEY=${AUTHNZ_KEY_ENCRYPTION_KEY:-change_me_in_production_32_byte_key}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-}
+      - AUTHNZ_KEY_ENCRYPTION_KEY=${AUTHNZ_KEY_ENCRYPTION_KEY:?Set AUTHNZ_KEY_ENCRYPTION_KEY (>=32 random bytes) in .env}
       - PASSWORD_HASH_ALGORITHM=${PASSWORD_HASH_ALGORITHM:-argon2id}
       - POLICY_FILE_PATH=/app/policies/rules.json
       - ROUTE_POLICY_FILE_PATH=/app/policies/routes.yaml
@@ -50,11 +54,11 @@ services:
     container_name: authnz_postgres
     restart: unless-stopped
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     environment:
       - POSTGRES_DB=${POSTGRES_DB:-authnz}
       - POSTGRES_USER=${POSTGRES_USER:-authnz_app}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-password123}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -70,11 +74,14 @@ services:
     container_name: authnz_redis
     restart: unless-stopped
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\""]
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -87,7 +94,7 @@ services:
     profiles: ["opa"]
     restart: unless-stopped
     ports:
-      - "8181:8181"
+      - "127.0.0.1:8181:8181"
     command:
       - "run"
       - "--server"

@@ -314,4 +314,10 @@ export interface AuthNZBrowserClientOptions {
   credentialsContainer?: CredentialsContainer;
   /** Extra default headers included on every Auth N&Z API request. */
   defaultHeaders?: Record<string, string>;
+  /**
+   * Additional origins permitted to receive `Authorization`, `X-CSRF-Token`, `credentials`,
+   * and 401 refresh retries via `client.fetch()`. Defaults to `[new URL(baseUrl).origin]` only.
+   * Requests to any other origin are passed through untouched without attaching credentials.
+   */
+  allowedOrigins?: string[];
 }

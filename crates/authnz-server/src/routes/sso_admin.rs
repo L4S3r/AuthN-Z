@@ -148,6 +148,35 @@ fn is_valid_slug(slug: &str) -> bool {
         && !matches!(slug, "google" | "github" | "microsoft" | "providers")
 }
 
+async fn validate_optional_outbound_sso_url(
+    state: &AppState,
+    field: &str,
+    raw: Option<&str>,
+) -> Result<(), ApiError> {
+    if let Some(url) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        crate::ssrf::validate_outbound_url(
+            url,
+            state.config.is_production(),
+            state.config.allow_private_outbound_urls,
+        )
+        .await
+        .map_err(|e| ApiError::bad_request(format!("Invalid {field}: {e}")))?;
+    }
+    Ok(())
+}
+
+fn validate_optional_redirect_sso_url(
+    state: &AppState,
+    field: &str,
+    raw: Option<&str>,
+) -> Result<(), ApiError> {
+    if let Some(url) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        crate::ssrf::validate_browser_redirect_url(url, state.config.is_production())
+            .map_err(|e| ApiError::bad_request(format!("Invalid {field}: {e}")))?;
+    }
+    Ok(())
+}
+
 async fn discover_sso_by_email(
     State(state): State<Arc<AppState>>,
     ValidatedJson(req): ValidatedJson<DiscoverSsoRequest>,
@@ -254,6 +283,21 @@ async fn create_sso_provider(
                 "OIDC provider requires 'issuer_url' or explicit 'authorization_endpoint' + 'token_endpoint'.",
             ));
         }
+        validate_optional_outbound_sso_url(&state, "issuer_url", req.issuer_url.as_deref()).await?;
+        validate_optional_outbound_sso_url(&state, "token_endpoint", req.token_endpoint.as_deref())
+            .await?;
+        validate_optional_outbound_sso_url(
+            &state,
+            "userinfo_endpoint",
+            req.userinfo_endpoint.as_deref(),
+        )
+        .await?;
+        validate_optional_outbound_sso_url(&state, "jwks_uri", req.jwks_uri.as_deref()).await?;
+        validate_optional_redirect_sso_url(
+            &state,
+            "authorization_endpoint",
+            req.authorization_endpoint.as_deref(),
+        )?;
     } else {
         if req
             .idp_sso_url
@@ -264,6 +308,7 @@ async fn create_sso_provider(
                 "SAML provider requires 'idp_sso_url'.",
             ));
         }
+        validate_optional_redirect_sso_url(&state, "idp_sso_url", req.idp_sso_url.as_deref())?;
         let cert = req
             .idp_certificate_pem
             .as_deref()
@@ -359,6 +404,7 @@ async fn update_sso_provider(
         existing.is_active = active;
     }
     if req.issuer_url.is_some() {
+        validate_optional_outbound_sso_url(&state, "issuer_url", req.issuer_url.as_deref()).await?;
         existing.issuer_url = req.issuer_url;
     }
     if req.client_id.is_some() {
@@ -372,21 +418,36 @@ async fn update_sso_provider(
         existing.scopes = scopes;
     }
     if req.authorization_endpoint.is_some() {
+        validate_optional_redirect_sso_url(
+            &state,
+            "authorization_endpoint",
+            req.authorization_endpoint.as_deref(),
+        )?;
         existing.authorization_endpoint = req.authorization_endpoint;
     }
     if req.token_endpoint.is_some() {
+        validate_optional_outbound_sso_url(&state, "token_endpoint", req.token_endpoint.as_deref())
+            .await?;
         existing.token_endpoint = req.token_endpoint;
     }
     if req.userinfo_endpoint.is_some() {
+        validate_optional_outbound_sso_url(
+            &state,
+            "userinfo_endpoint",
+            req.userinfo_endpoint.as_deref(),
+        )
+        .await?;
         existing.userinfo_endpoint = req.userinfo_endpoint;
     }
     if req.jwks_uri.is_some() {
+        validate_optional_outbound_sso_url(&state, "jwks_uri", req.jwks_uri.as_deref()).await?;
         existing.jwks_uri = req.jwks_uri;
     }
     if req.idp_entity_id.is_some() {
         existing.idp_entity_id = req.idp_entity_id;
     }
     if req.idp_sso_url.is_some() {
+        validate_optional_redirect_sso_url(&state, "idp_sso_url", req.idp_sso_url.as_deref())?;
         existing.idp_sso_url = req.idp_sso_url;
     }
     if let Some(ref cert) = req.idp_certificate_pem {

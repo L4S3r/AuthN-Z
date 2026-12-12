@@ -6,11 +6,30 @@ use redis::{aio::ConnectionManager, AsyncCommands};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::models::UserRecord;
+
+const MAX_IN_MEMORY_RATE_LIMIT_ENTRIES: usize = 50_000;
+
+/// Outcome of a revocation check against Redis + local write-through fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevocationCheck {
+    Active,
+    Revoked,
+    BackendError(String),
+}
+
+/// Outcome of an atomic single-use JTI claim (refresh token rotation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsumeJtiOutcome {
+    Consumed,
+    AlreadyConsumed,
+    BackendError(String),
+}
 
 /// Redis Pub/Sub channel for cross-node L1 user profile cache invalidation.
 pub const CHANNEL_CACHE_INVALIDATE: &str = "authnz:cache:invalidate";
@@ -33,6 +52,7 @@ struct InMemoryEphemeral {
     failed_logins: HashMap<String, (u32, Instant)>,
     lockouts: HashMap<String, Instant>,
     kv_json: HashMap<String, (Value, Instant)>,
+    counters: HashMap<String, (u64, Instant)>,
     rate_limits: HashMap<String, (u64, Instant)>,
     perm_cache: HashMap<String, (bool, Instant)>,
 }
@@ -48,6 +68,7 @@ pub struct EphemeralStore {
     user_cache_l2_ttl: u64,
     policy_cache_ttl: u64,
     node_id: String,
+    force_revocation_error: AtomicBool,
 }
 
 impl EphemeralStore {
@@ -124,7 +145,14 @@ impl EphemeralStore {
             user_cache_l2_ttl: l2_ttl_secs,
             policy_cache_ttl,
             node_id: Uuid::new_v4().to_string(),
+            force_revocation_error: AtomicBool::new(false),
         })
+    }
+
+    /// Test helper to simulate a Redis revocation backend outage deterministically.
+    #[doc(hidden)]
+    pub fn set_revocation_backend_fault(&self, fault: bool) {
+        self.force_revocation_error.store(fault, Ordering::Relaxed);
     }
 
     pub fn is_redis_connected(&self) -> bool {
@@ -245,58 +273,175 @@ impl EphemeralStore {
 
     // --- Token & Family Revocation (`revoked_token:<jti>`, `revoked_family:<fid>`) ---
 
-    pub async fn revoke_token(&self, jti: &str, ttl_seconds: u64) {
+    /// Revoke a token JTI. Returns `false` if the Redis write failed (the revocation is still
+    /// written through to local memory so this node never forgets it).
+    pub async fn revoke_token(&self, jti: &str, ttl_seconds: u64) -> bool {
         let ttl = ttl_seconds.max(1);
+        let mut redis_ok = true;
         if let Some(mut mgr) = self.redis.clone() {
-            let _: redis::RedisResult<()> =
+            let res: redis::RedisResult<()> =
                 mgr.set_ex(format!("revoked_token:{jti}"), "1", ttl).await;
-            return;
+            if let Err(e) = res {
+                tracing::error!(jti = %jti, error = %e, "Redis revoke_token failed; falling back to local write-through");
+                redis_ok = false;
+            }
         }
-        let mut g = self.mem.write().await;
-        g.revoked_tokens
-            .insert(jti.to_string(), Instant::now() + Duration::from_secs(ttl));
+        if self.redis.is_none() || !redis_ok {
+            let mut g = self.mem.write().await;
+            g.revoked_tokens
+                .insert(jti.to_string(), Instant::now() + Duration::from_secs(ttl));
+        }
+        redis_ok
+    }
+
+    pub async fn check_token_revoked(&self, jti: &str) -> RevocationCheck {
+        {
+            let g = self.mem.read().await;
+            if g.revoked_tokens
+                .get(jti)
+                .is_some_and(|exp| Instant::now() < *exp)
+            {
+                return RevocationCheck::Revoked;
+            }
+        }
+        if self.force_revocation_error.load(Ordering::Relaxed) {
+            return RevocationCheck::BackendError(
+                "simulated Redis revocation backend fault".into(),
+            );
+        }
+        if let Some(mut mgr) = self.redis.clone() {
+            let exists: redis::RedisResult<bool> = mgr.exists(format!("revoked_token:{jti}")).await;
+            return match exists {
+                Ok(true) => RevocationCheck::Revoked,
+                Ok(false) => RevocationCheck::Active,
+                Err(e) => {
+                    tracing::error!(jti = %jti, error = %e, "Redis is_token_revoked failed");
+                    RevocationCheck::BackendError(e.to_string())
+                }
+            };
+        }
+        RevocationCheck::Active
     }
 
     pub async fn is_token_revoked(&self, jti: &str) -> bool {
-        if let Some(mut mgr) = self.redis.clone() {
-            let exists: redis::RedisResult<bool> = mgr.exists(format!("revoked_token:{jti}")).await;
-            if let Ok(true) = exists {
-                return true;
+        !matches!(self.check_token_revoked(jti).await, RevocationCheck::Active)
+    }
+
+    /// Atomically claim a single-use token `jti` (e.g. refresh token rotation).
+    /// Returns `Consumed` iff this caller was the first to claim `jti`, `AlreadyConsumed` on replay,
+    /// or `BackendError` if Redis failed (callers MUST fail closed).
+    pub async fn try_consume_jti(&self, jti: &str, ttl_seconds: u64) -> ConsumeJtiOutcome {
+        let ttl = ttl_seconds.max(1);
+        {
+            let g = self.mem.read().await;
+            if g.revoked_tokens
+                .get(jti)
+                .is_some_and(|exp| Instant::now() < *exp)
+            {
+                return ConsumeJtiOutcome::AlreadyConsumed;
             }
         }
-        let g = self.mem.read().await;
-        g.revoked_tokens
-            .get(jti)
-            .is_some_and(|exp| Instant::now() < *exp)
-    }
-
-    pub async fn revoke_family(&self, family_id: &str, ttl_seconds: u64) {
-        let ttl = ttl_seconds.max(1);
+        if self.force_revocation_error.load(Ordering::Relaxed) {
+            return ConsumeJtiOutcome::BackendError(
+                "simulated Redis revocation backend fault".into(),
+            );
+        }
         if let Some(mut mgr) = self.redis.clone() {
-            let _: redis::RedisResult<()> = mgr
-                .set_ex(format!("revoked_family:{family_id}"), "1", ttl)
+            let key = format!("revoked_token:{jti}");
+            let res: redis::RedisResult<Option<String>> = redis::cmd("SET")
+                .arg(&key)
+                .arg("1")
+                .arg("NX")
+                .arg("EX")
+                .arg(ttl)
+                .query_async(&mut mgr)
                 .await;
-            return;
+            return match res {
+                Ok(Some(_)) => ConsumeJtiOutcome::Consumed,
+                Ok(None) => ConsumeJtiOutcome::AlreadyConsumed,
+                Err(e) => {
+                    tracing::error!(jti = %jti, error = %e, "Redis consume_jti failed; failing closed");
+                    let mut g = self.mem.write().await;
+                    g.revoked_tokens
+                        .insert(jti.to_string(), Instant::now() + Duration::from_secs(ttl));
+                    ConsumeJtiOutcome::BackendError(e.to_string())
+                }
+            };
         }
         let mut g = self.mem.write().await;
-        g.revoked_families.insert(
-            family_id.to_string(),
-            Instant::now() + Duration::from_secs(ttl),
-        );
+        let now = Instant::now();
+        if g.revoked_tokens.get(jti).is_some_and(|exp| now < *exp) {
+            return ConsumeJtiOutcome::AlreadyConsumed;
+        }
+        g.revoked_tokens
+            .insert(jti.to_string(), now + Duration::from_secs(ttl));
+        ConsumeJtiOutcome::Consumed
     }
 
-    pub async fn is_family_revoked(&self, family_id: &str) -> bool {
+    pub async fn consume_jti(&self, jti: &str, ttl_seconds: u64) -> bool {
+        matches!(
+            self.try_consume_jti(jti, ttl_seconds).await,
+            ConsumeJtiOutcome::Consumed
+        )
+    }
+
+    pub async fn revoke_family(&self, family_id: &str, ttl_seconds: u64) -> bool {
+        let ttl = ttl_seconds.max(1);
+        let mut redis_ok = true;
+        if let Some(mut mgr) = self.redis.clone() {
+            let res: redis::RedisResult<()> = mgr
+                .set_ex(format!("revoked_family:{family_id}"), "1", ttl)
+                .await;
+            if let Err(e) = res {
+                tracing::error!(family_id = %family_id, error = %e, "Redis revoke_family failed; falling back to local write-through");
+                redis_ok = false;
+            }
+        }
+        if self.redis.is_none() || !redis_ok {
+            let mut g = self.mem.write().await;
+            g.revoked_families.insert(
+                family_id.to_string(),
+                Instant::now() + Duration::from_secs(ttl),
+            );
+        }
+        redis_ok
+    }
+
+    pub async fn check_family_revoked(&self, family_id: &str) -> RevocationCheck {
+        {
+            let g = self.mem.read().await;
+            if g.revoked_families
+                .get(family_id)
+                .is_some_and(|exp| Instant::now() < *exp)
+            {
+                return RevocationCheck::Revoked;
+            }
+        }
+        if self.force_revocation_error.load(Ordering::Relaxed) {
+            return RevocationCheck::BackendError(
+                "simulated Redis revocation backend fault".into(),
+            );
+        }
         if let Some(mut mgr) = self.redis.clone() {
             let exists: redis::RedisResult<bool> =
                 mgr.exists(format!("revoked_family:{family_id}")).await;
-            if let Ok(true) = exists {
-                return true;
-            }
+            return match exists {
+                Ok(true) => RevocationCheck::Revoked,
+                Ok(false) => RevocationCheck::Active,
+                Err(e) => {
+                    tracing::error!(family_id = %family_id, error = %e, "Redis is_family_revoked failed");
+                    RevocationCheck::BackendError(e.to_string())
+                }
+            };
         }
-        let g = self.mem.read().await;
-        g.revoked_families
-            .get(family_id)
-            .is_some_and(|exp| Instant::now() < *exp)
+        RevocationCheck::Active
+    }
+
+    pub async fn is_family_revoked(&self, family_id: &str) -> bool {
+        !matches!(
+            self.check_family_revoked(family_id).await,
+            RevocationCheck::Active
+        )
     }
 
     // --- Account Lockout (`failed_logins:<uid>`, `lockout:<uid>`) ---
@@ -430,6 +575,43 @@ impl EphemeralStore {
             .map(|(v, _)| v)
     }
 
+    /// Atomically increment a TTL-bounded counter (e.g. MFA verification attempts).
+    pub async fn increment_counter(&self, key: &str, ttl_seconds: u64) -> u64 {
+        let ttl = ttl_seconds.max(1);
+        if let Some(mut mgr) = self.redis.clone() {
+            let current: redis::RedisResult<u64> = mgr.incr(key, 1).await;
+            if let Ok(n) = current {
+                if n == 1 {
+                    let _: redis::RedisResult<()> = mgr.expire(key, ttl as i64).await;
+                }
+                return n;
+            }
+        }
+        let mut g = self.mem.write().await;
+        let now = Instant::now();
+        enforce_bounded_window_map(&mut g.counters, now, MAX_IN_MEMORY_RATE_LIMIT_ENTRIES);
+        let entry = g
+            .counters
+            .entry(key.to_string())
+            .or_insert((0, now + Duration::from_secs(ttl)));
+        if now >= entry.1 {
+            *entry = (0, now + Duration::from_secs(ttl));
+        }
+        entry.0 += 1;
+        entry.0
+    }
+
+    /// Delete an ephemeral key (e.g. cleanup of attempt counters after challenge completion).
+    pub async fn delete_key(&self, key: &str) {
+        if let Some(mut mgr) = self.redis.clone() {
+            let _: redis::RedisResult<()> = mgr.del(key).await;
+            return;
+        }
+        let mut g = self.mem.write().await;
+        g.counters.remove(key);
+        g.kv_json.remove(key);
+    }
+
     // --- Rate Limiting (`rate_limit:<key>`) ---
 
     pub async fn check_rate_limit(
@@ -451,9 +633,7 @@ impl EphemeralStore {
 
         let mut g = self.mem.write().await;
         let now = Instant::now();
-        if g.rate_limits.len() > 5000 {
-            g.rate_limits.retain(|_, (_, exp)| now < *exp);
-        }
+        enforce_bounded_window_map(&mut g.rate_limits, now, MAX_IN_MEMORY_RATE_LIMIT_ENTRIES);
         let entry = g
             .rate_limits
             .entry(key.to_string())
@@ -662,6 +842,26 @@ impl EphemeralStore {
     }
 }
 
+/// Prune expired entries and cap in-memory window maps so spoofed or flooded keys cannot exhaust RAM.
+fn enforce_bounded_window_map(
+    map: &mut HashMap<String, (u64, Instant)>,
+    now: Instant,
+    max_entries: usize,
+) {
+    if map.len() >= 5000 {
+        map.retain(|_, (_, exp)| now < *exp);
+    }
+    if map.len() >= max_entries {
+        let evict_count = (max_entries / 10).max(1);
+        let mut by_expiry: Vec<(String, Instant)> =
+            map.iter().map(|(k, (_, exp))| (k.clone(), *exp)).collect();
+        by_expiry.sort_by_key(|(_, exp)| *exp);
+        for (k, _) in by_expiry.into_iter().take(evict_count) {
+            map.remove(&k);
+        }
+    }
+}
+
 /// Parse either Rust-serialized `UserRecord` or Python-serialized `UserProfileCache` JSON.
 fn parse_cached_user_json(raw: &str) -> std::result::Result<UserRecord, String> {
     if let Ok(u) = serde_json::from_str::<UserRecord>(raw) {
@@ -699,6 +899,17 @@ fn parse_cached_user_json(raw: &str) -> std::result::Result<UserRecord, String> 
         .and_then(Value::as_str)
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|d| d.with_timezone(&Utc));
+    let tokens_valid_after = val
+        .get("tokens_valid_after")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or(DateTime::UNIX_EPOCH);
+    let token_version = val
+        .get("token_version")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let mfa_last_totp_step = val.get("mfa_last_totp_step").and_then(Value::as_i64);
     Ok(UserRecord {
         id,
         username: val
@@ -724,6 +935,9 @@ fn parse_cached_user_json(raw: &str) -> std::result::Result<UserRecord, String> 
             .get("metadata")
             .cloned()
             .unwrap_or_else(|| serde_json::json!({})),
+        tokens_valid_after,
+        token_version,
+        mfa_last_totp_step,
     })
 }
 
@@ -747,6 +961,9 @@ mod tests {
             created_at: Utc::now(),
             roles: vec!["user".into()],
             metadata: serde_json::json!({}),
+            tokens_valid_after: DateTime::UNIX_EPOCH,
+            token_version: 1,
+            mfa_last_totp_step: None,
         };
         store.cache_user(&user).await;
         assert!(store.get_cached_user(uid).await.is_some());
@@ -772,5 +989,36 @@ mod tests {
             .get_cached_user_by_identifier("cache_user@example.com")
             .await
             .is_none());
+    }
+
+    #[test]
+    fn wave3_bounded_window_map_prunes_expired_and_caps_active_entries() {
+        let mut map: HashMap<String, (u64, Instant)> = HashMap::new();
+        let now = Instant::now();
+        let past = now.checked_sub(Duration::from_secs(10)).unwrap_or(now);
+        let future_soon = now + Duration::from_secs(30);
+        let future_later = now + Duration::from_secs(300);
+
+        // Insert 20 entries exceeding a cap of 10 (half expired, half active)
+        for i in 0..10 {
+            map.insert(format!("soon-{i}"), (1, future_soon));
+        }
+        for i in 0..5 {
+            map.insert(format!("later-{i}"), (1, future_later));
+        }
+        map.insert("expired".into(), (1, past));
+
+        enforce_bounded_window_map(&mut map, now, 10);
+        assert!(
+            map.len() < 16,
+            "map must evict oldest entries once max_entries is exceeded"
+        );
+        // Repeated enforcement drives size strictly below cap
+        for _ in 0..10 {
+            enforce_bounded_window_map(&mut map, now, 10);
+        }
+        assert!(map.len() < 10);
+        // Longer-lived entries survive eviction over soonest-expiring ones
+        assert!(map.contains_key("later-0"));
     }
 }

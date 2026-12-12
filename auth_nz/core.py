@@ -61,9 +61,17 @@ def needs_rehash(
     )
 
 
-def verify_jwt_with_jwks(token: str, jwks: Dict[str, Any] | str) -> Dict[str, Any]:
+def verify_jwt_with_jwks(
+    token: str,
+    jwks: Dict[str, Any] | str,
+    expected_issuer: Optional[str] = None,
+    expected_audience: Optional[str] = None,
+) -> Dict[str, Any]:
     raw = jwks if isinstance(jwks, str) else json.dumps(jwks)
-    return json.loads(_require_core().verify_jwt_with_jwks(token, raw))
+    try:
+        return json.loads(_require_core().verify_jwt_with_jwks(token, raw, expected_issuer, expected_audience))
+    except TypeError:
+        return json.loads(_require_core().verify_jwt_with_jwks(token, raw))
 
 
 def generate_totp_secret() -> str:

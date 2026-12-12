@@ -154,6 +154,16 @@ async fn exchange_link_identity(
     headers: HeaderMap,
     ValidatedJson(req): ValidatedJson<ExchangeLinkRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    let verifier = req
+        .code_verifier
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| v.len() >= 43)
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "PKCE code_verifier (>= 43 characters per RFC 7636) is required for /exchange.",
+            )
+        })?;
     let prov = provider.trim().to_lowercase();
     let redirect_uri = req.redirect_uri.unwrap_or_else(|| {
         format!(
@@ -166,7 +176,7 @@ async fn exchange_link_identity(
         &prov,
         &req.code,
         &redirect_uri,
-        req.code_verifier.as_deref(),
+        Some(verifier),
         None,
     )
     .await?;

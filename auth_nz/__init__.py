@@ -75,14 +75,17 @@ from auth_nz.exceptions import (
 from auth_nz.guards import (
     CurrentUser,
     extract_bearer_or_cookie,
+    has_role,
+    has_workspace_role,
     remote_require_auth,
     remote_require_permission,
     remote_require_role,
     require_auth,
     require_permission,
     require_role,
+    require_workspace_role,
 )
-from auth_nz.jwks import JWKSVerifier, verify_webhook_signature
+from auth_nz.jwks import JWKSVerifier, WebhookReplayCache, verify_webhook_signature
 from auth_nz.models import AuthNZUserMixin, Base
 
 __all__ = [
@@ -92,13 +95,17 @@ __all__ = [
     # Client, JWKS & Webhooks
     "AuthNZClient",
     "JWKSVerifier",
+    "WebhookReplayCache",
     "verify_webhook_signature",
     "sign_webhook",
     # FastAPI Guards
     "CurrentUser",
     "extract_bearer_or_cookie",
+    "has_role",
+    "has_workspace_role",
     "require_auth",
     "require_role",
+    "require_workspace_role",
     "require_permission",
     "remote_require_auth",
     "remote_require_role",

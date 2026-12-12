@@ -256,7 +256,6 @@ class TaskRepository:
             "assignee_email",
             "assignee_name",
             "due_date",
-            "workspace_id",
             "tags",
             "assignees",
         }
@@ -293,11 +292,6 @@ class TaskRepository:
             return await self.get_task(task_id, session=session)
 
         async with self._use_session(session) as (sess, should_commit):
-            if "workspace_id" in filtered:
-                filtered["workspace_id"] = await self._resolve_workspace_id(
-                    sess, filtered["workspace_id"]
-                )
-
             stmt = (
                 update(Task)
                 .where(Task.id == tid)
@@ -329,10 +323,21 @@ class TaskRepository:
             return (result.rowcount or 0) > 0
 
     async def list_team_members(
-        self, session: Optional[AsyncSession] = None
+        self,
+        workspace_id: Optional[str] = None,
+        session: Optional[AsyncSession] = None,
     ) -> List[Dict[str, Any]]:
+        if not workspace_id:
+            return []
+        try:
+            ws_uuid = uuid.UUID(str(workspace_id).strip())
+        except (ValueError, AttributeError):
+            return []
+
         async with self._use_session(session) as (sess, _):
-            tm_res = await sess.execute(select(TeamMember))
+            tm_res = await sess.execute(
+                select(TeamMember).where(TeamMember.workspace_id == ws_uuid)
+            )
             invites = tm_res.scalars().all()
 
         members: List[Dict[str, Any]] = []
@@ -342,6 +347,7 @@ class TaskRepository:
             exp_str = inv.expires_at.isoformat() if inv.expires_at else None
             members.append({
                 "id": str(inv.id),
+                "workspace_id": str(inv.workspace_id) if inv.workspace_id else None,
                 "email": inv.email,
                 "name": inv.name or email.split("@")[0],
                 "role": inv.role,
@@ -353,37 +359,41 @@ class TaskRepository:
             })
         return members
 
-    async def invite_member(
+    async def create_team_invite(
         self,
+        workspace_id: str,
         email: str,
-        name: str,
+        name: Optional[str] = None,
         role: str = "viewer",
         department: str = "General",
         invited_by: str = "admin",
+        invite_token: Optional[str] = None,
         expires_days: int = 7,
         session: Optional[AsyncSession] = None,
     ) -> Dict[str, Any]:
+        ws_uuid = uuid.UUID(str(workspace_id).strip())
         clean_email = email.strip().lower()
-        clean_name = name.strip()
+        clean_name = (name or "").strip() or clean_email.split("@")[0]
         member_id = uuid.uuid4()
-        invite_token = secrets.token_urlsafe(32)
+        token = invite_token or secrets.token_urlsafe(32)
         now = datetime.now(timezone.utc)
         expires_at = now + timedelta(days=expires_days)
 
         stmt = pg_insert(TeamMember).values(
             id=member_id,
+            workspace_id=ws_uuid,
             email=clean_email,
             name=clean_name,
             role=role,
             department=department,
             status="invited",
             invited_by=invited_by,
-            invite_token=invite_token,
+            invite_token=token,
             expires_at=expires_at,
             invited_at=now,
         )
         stmt = stmt.on_conflict_do_update(
-            index_elements=[TeamMember.email],
+            index_elements=[TeamMember.workspace_id, TeamMember.email],
             set_={
                 "name": stmt.excluded.name,
                 "role": stmt.excluded.role,
@@ -402,16 +412,40 @@ class TaskRepository:
 
         return {
             "id": str(member_id),
+            "workspace_id": str(ws_uuid),
             "email": clean_email,
             "name": clean_name,
             "role": role,
             "department": department,
             "status": "invited",
             "invited_by": invited_by,
-            "invite_token": invite_token,
             "expires_at": expires_at.isoformat(),
             "invited_at": now.isoformat(),
         }
+
+    async def invite_member(
+        self,
+        email: str,
+        name: str,
+        role: str = "viewer",
+        department: str = "General",
+        invited_by: str = "admin",
+        expires_days: int = 7,
+        workspace_id: Optional[str] = None,
+        session: Optional[AsyncSession] = None,
+    ) -> Dict[str, Any]:
+        if not workspace_id:
+            raise ValueError("workspace_id is required to invite a team member.")
+        return await self.create_team_invite(
+            workspace_id=workspace_id,
+            email=email,
+            name=name,
+            role=role,
+            department=department,
+            invited_by=invited_by,
+            expires_days=expires_days,
+            session=session,
+        )
 
     async def get_invitation_by_token(
         self, token: str, session: Optional[AsyncSession] = None
@@ -469,19 +503,37 @@ class TaskRepository:
                 await sess.commit()
             return (result.rowcount or 0) > 0
 
-    async def remove_member(
-        self, email: str, session: Optional[AsyncSession] = None
+    async def delete_team_member(
+        self,
+        email: str,
+        workspace_id: Optional[str] = None,
+        session: Optional[AsyncSession] = None,
     ) -> bool:
         clean_email = (email or "").strip().lower()
-        if not clean_email:
+        if not clean_email or not workspace_id:
+            return False
+        try:
+            ws_uuid = uuid.UUID(str(workspace_id).strip())
+        except (ValueError, AttributeError):
             return False
 
         async with self._use_session(session) as (sess, should_commit):
-            stmt = delete(TeamMember).where(func.lower(TeamMember.email) == clean_email)
+            stmt = delete(TeamMember).where(
+                TeamMember.workspace_id == ws_uuid,
+                func.lower(TeamMember.email) == clean_email,
+            )
             result = await sess.execute(stmt)
             if should_commit:
                 await sess.commit()
             return (result.rowcount or 0) > 0
+
+    async def remove_member(
+        self,
+        email: str,
+        workspace_id: Optional[str] = None,
+        session: Optional[AsyncSession] = None,
+    ) -> bool:
+        return await self.delete_team_member(email=email, workspace_id=workspace_id, session=session)
 
 
 task_repo = TaskRepository()

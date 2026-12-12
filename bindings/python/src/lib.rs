@@ -2,9 +2,9 @@ use authnz_core::{
     device::{hash_token_sha256, parse_device_label},
     etag::generate_etag,
     policy::{policy_cache_key, DeclarativePolicyEngine},
-    token::{verify_token_with_jwks, Ed25519KeyPair, Jwks, JwtService},
+    token::{verify_access_token_with_jwks, Ed25519KeyPair, Jwks, JwtService},
     webhook::{sign_webhook, verify_webhook_signature},
-    HashAlgorithm, MfaService, PasswordHasher, PasswordHasherConfig,
+    AuthNZError, HashAlgorithm, MfaService, PasswordHasher, PasswordHasherConfig,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -12,6 +12,13 @@ use serde_json::{Map, Value};
 
 fn to_py_err(err: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(err.to_string())
+}
+
+fn to_token_py_err(err: AuthNZError) -> PyErr {
+    match err {
+        AuthNZError::TokenExpired(msg) => PyValueError::new_err(format!("TOKEN_EXPIRED: {msg}")),
+        other => PyValueError::new_err(format!("INVALID_TOKEN: {other}")),
+    }
 }
 
 fn make_hasher(
@@ -52,7 +59,7 @@ fn hash_password(
     )?;
     let algo = HashAlgorithm::parse(algorithm).map_err(to_py_err)?;
     let pw = plain_password.to_string();
-    py.detach(move || hasher.hash(&pw, Some(algo)).map_err(to_py_err))
+    py.detach(move || hasher.hash_owned(pw, Some(algo)).map_err(to_py_err))
 }
 
 #[pyfunction]
@@ -60,7 +67,7 @@ fn verify_password(py: Python<'_>, plain_password: &str, hashed_password: &str) 
     let hasher = PasswordHasher::new(PasswordHasherConfig::default()).map_err(to_py_err)?;
     let pw = plain_password.to_string();
     let hashed = hashed_password.to_string();
-    Ok(py.detach(move || hasher.verify(&pw, &hashed)))
+    Ok(py.detach(move || hasher.verify_owned(pw, &hashed)))
 }
 
 #[pyfunction]
@@ -128,9 +135,16 @@ fn generate_ed25519_keypair(kid: Option<String>) -> PyResult<(String, String)> {
 }
 
 #[pyfunction]
-fn verify_jwt_with_jwks(token: &str, jwks_json: &str) -> PyResult<String> {
+#[pyo3(signature = (token, jwks_json, expected_issuer=None, expected_audience=None))]
+fn verify_jwt_with_jwks(
+    token: &str,
+    jwks_json: &str,
+    expected_issuer: Option<&str>,
+    expected_audience: Option<&str>,
+) -> PyResult<String> {
     let jwks: Jwks = serde_json::from_str(jwks_json).map_err(to_py_err)?;
-    let claims = verify_token_with_jwks(token, &jwks).map_err(to_py_err)?;
+    let claims = verify_access_token_with_jwks(token, &jwks, expected_issuer, expected_audience)
+        .map_err(to_token_py_err)?;
     serde_json::to_string(&claims).map_err(to_py_err)
 }
 
@@ -219,13 +233,18 @@ fn py_verify_webhook_signature(
     tolerance_secs: i64,
     now_secs: Option<i64>,
 ) -> bool {
+    let effective_tolerance = if tolerance_secs > 0 {
+        tolerance_secs
+    } else {
+        300
+    };
     verify_webhook_signature(
         secret,
         msg_id,
         timestamp_secs,
         payload,
         signature_header,
-        tolerance_secs,
+        effective_tolerance,
         now_secs,
     )
 }

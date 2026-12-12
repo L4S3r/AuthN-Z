@@ -14,6 +14,10 @@ from apps.tasktracker.deps import (
     email_svc,
     get_current_user,
     has_role,
+    outbound_email_limiter,
+    require_workspace_member,
+    resolve_actor_label,
+    validate_workspace_assignee_emails,
 )
 from apps.tasktracker.emails import send_task_assignment_email
 from apps.tasktracker.repository import task_repo
@@ -98,10 +102,7 @@ async def get_task(
     task = await task_repo.get_task(task_id)
     if not task:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
-    if not has_role(current_user.get("roles") or [], "superadmin"):
-        workspaces = await authnz_client.list_workspaces(current_user.get("access_token", ""))
-        if not any(str(w.get("id")) == str(task["workspace_id"]) for w in workspaces):
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Access denied.")
+    await require_workspace_member(current_user, str(task["workspace_id"]), min_role="viewer")
     return {"status": "SUCCESS", "task": task}
 
 
@@ -114,24 +115,37 @@ async def create_task(
     if not ws_id:
         raise HTTPException(status_code=400, detail="workspace_id is required.")
 
-    allowed = await authnz_client.check_permission(
-        access_token=current_user.get("access_token", ""),
-        action="create",
-        resource_type="tasks",
-        resource_id=str(ws_id),
-        context={"workspace_id": str(ws_id)},
-    )
-    if not allowed and not has_role(current_user.get("roles") or [], "editor"):
-        raise HTTPException(status_code=403, detail="Editor role or tasks:create permission required.")
+    await require_workspace_member(current_user, str(ws_id), min_role="editor")
 
     payload = req.model_dump()
+    candidate_emails = [
+        str(a.get("email"))
+        for a in (payload.get("assignees") or [])
+        if isinstance(a, dict) and a.get("email")
+    ]
+    if payload.get("assignee_email"):
+        candidate_emails.append(str(payload["assignee_email"]))
+
+    verified_emails = await validate_workspace_assignee_emails(
+        current_user, str(ws_id), candidate_emails
+    )
+    if verified_emails and not outbound_email_limiter.check_and_consume(
+        current_user["user_id"], len(verified_emails)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Outbound email rate limit exceeded. Please retry later.",
+        )
+
     payload["workspace_id"] = str(ws_id)
-    payload["created_by"] = current_user.get("email") or current_user["user_id"]
+    payload["created_by"] = await resolve_actor_label(current_user)
     task = await task_repo.create_task(payload)
 
+    dispatched_set: set[str] = set()
     for assignee in task.get("assignees") or []:
-        target_email = assignee.get("email")
-        if target_email:
+        target_email = str(assignee.get("email") or "").strip().lower()
+        if target_email and target_email in verified_emails and target_email not in dispatched_set:
+            dispatched_set.add(target_email)
             send_task_assignment_email(
                 email_svc=email_svc,
                 recipient_email=target_email,
@@ -160,10 +174,24 @@ async def update_task(
     existing = await task_repo.get_task(task_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Task not found.")
-    if not has_role(current_user.get("roles") or [], "editor"):
-        raise HTTPException(status_code=403, detail="Editor role required to update tasks.")
+    await require_workspace_member(current_user, str(existing["workspace_id"]), min_role="editor")
 
-    updates = {k: v for k, v in req.model_dump(exclude_unset=True).items()}
+    updates = {
+        k: v
+        for k, v in req.model_dump(exclude_unset=True).items()
+        if k != "workspace_id"
+    }
+    update_emails = [
+        str(a.get("email"))
+        for a in (updates.get("assignees") or [])
+        if isinstance(a, dict) and a.get("email")
+    ]
+    if updates.get("assignee_email"):
+        update_emails.append(str(updates["assignee_email"]))
+    if update_emails:
+        await validate_workspace_assignee_emails(
+            current_user, str(existing["workspace_id"]), update_emails
+        )
     updated = await task_repo.update_task(task_id, updates)
     await ws_manager.broadcast_to_workspace(
         str(existing["workspace_id"]),
@@ -180,8 +208,7 @@ async def delete_task(
     existing = await task_repo.get_task(task_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Task not found.")
-    if not has_role(current_user.get("roles") or [], "admin"):
-        raise HTTPException(status_code=403, detail="Admin role required to delete tasks.")
+    await require_workspace_member(current_user, str(existing["workspace_id"]), min_role="admin")
 
     await task_repo.delete_task(task_id)
     await ws_manager.broadcast_to_workspace(

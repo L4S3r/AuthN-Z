@@ -1,4 +1,7 @@
-use authnz_core::device::{hash_token_sha256, parse_device_label};
+use authnz_core::{
+    device::{hash_token_sha256, parse_device_label},
+    AuthNZError,
+};
 use authnz_store::{NewAuditEvent, UpdateUserInput};
 use axum::{
     extract::State,
@@ -35,6 +38,14 @@ pub fn router() -> Router<Arc<AppState>> {
 #[derive(Debug, Deserialize)]
 struct MfaVerifySetupRequest {
     code: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct MfaDisableRequest {
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,10 +136,24 @@ async fn verify_mfa_setup(
 
     meta.insert("mfa_enabled".into(), json!(true));
     meta.insert("mfa_secret".into(), json!(pending_secret));
-    if let Some(pending_codes) = meta.remove("pending_backup_codes") {
-        meta.insert("backup_codes".into(), pending_codes);
-    }
+    let pending_hashes: Vec<String> = meta
+        .remove("pending_backup_codes")
+        .and_then(|v| v.as_array().cloned())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    meta.remove("backup_codes");
     meta.remove("pending_mfa_secret");
+
+    state
+        .store
+        .replace_mfa_backup_codes(principal.user.id, &pending_hashes)
+        .await?;
+    state.store.reset_mfa_totp_step(principal.user.id).await?;
 
     state
         .store
@@ -181,19 +206,70 @@ async fn disable_mfa(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
     headers: HeaderMap,
+    body: Option<Json<MfaDisableRequest>>,
 ) -> Result<Response, ApiError> {
+    let req = body.map(|Json(b)| b).unwrap_or_default();
     let mut meta = principal
         .user
         .metadata
         .as_object()
         .cloned()
         .unwrap_or_default();
+
+    // Require step-up re-authentication (current password or valid TOTP/backup code)
+    // before disabling two-factor authentication.
+    let mut reauthenticated = false;
+    if let Some(code) = req.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(secret) = meta.get("mfa_secret").and_then(Value::as_str) {
+            if let Some(step) = state.mfa.verify_totp_step_now(secret, code, 1) {
+                if state
+                    .store
+                    .record_mfa_totp_step(principal.user.id, step as i64)
+                    .await?
+                {
+                    reauthenticated = true;
+                }
+            }
+        }
+        if !reauthenticated {
+            ensure_legacy_backup_codes_migrated(&state, principal.user.id, &mut meta).await?;
+            let hash = state.mfa.hash_backup_code(code);
+            if state
+                .store
+                .consume_mfa_backup_code(principal.user.id, &hash)
+                .await?
+            {
+                reauthenticated = true;
+            }
+        }
+    } else if principal.user.has_password() {
+        if let Some(pw) = req.password.as_deref().filter(|s| !s.is_empty()) {
+            if state
+                .verify_password_blocking(pw.to_string(), principal.user.hashed_password.clone())
+                .await
+            {
+                reauthenticated = true;
+            }
+        }
+    }
+
+    if !reauthenticated {
+        return Err(ApiError::unauthorized(
+            "Re-authentication required: provide your current password or a valid MFA code to disable two-factor authentication.",
+        ));
+    }
+
     meta.insert("mfa_enabled".into(), json!(false));
     meta.remove("mfa_secret");
     meta.remove("backup_codes");
     meta.remove("pending_mfa_secret");
     meta.remove("pending_backup_codes");
 
+    state
+        .store
+        .replace_mfa_backup_codes(principal.user.id, &[])
+        .await?;
+    state.store.reset_mfa_totp_step(principal.user.id).await?;
     state
         .store
         .update_user(
@@ -225,6 +301,35 @@ async fn disable_mfa(
     Ok(resp)
 }
 
+async fn ensure_legacy_backup_codes_migrated(
+    state: &AppState,
+    user_id: Uuid,
+    meta: &mut Map<String, Value>,
+) -> Result<(), ApiError> {
+    let Some(legacy_codes) = meta
+        .get("backup_codes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(());
+    };
+    let migrated = state
+        .store
+        .migrate_legacy_mfa_backup_codes(user_id, &legacy_codes)
+        .await?;
+    meta.remove("backup_codes");
+    if migrated {
+        state.cache.invalidate_user_cache(user_id, true).await;
+    }
+    Ok(())
+}
+
 async fn complete_mfa(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -237,6 +342,23 @@ async fn complete_mfa(
         .unwrap_or("")
         .to_string();
 
+    if !state
+        .cache
+        .check_rate_limit(&format!("mfa_complete_ip:{client_ip}"), 15, 60)
+        .await
+        || !state
+            .cache
+            .check_rate_limit(&format!("mfa_complete_user:{}", req.user_id.trim()), 10, 60)
+            .await
+    {
+        state
+            .metrics
+            .record_security_event("WARNING", "MFA_RATE_LIMITED");
+        return Err(ApiError::from_core(AuthNZError::RateLimitExceeded {
+            retry_after_seconds: 60,
+        }));
+    }
+
     let uid = Uuid::parse_str(req.user_id.trim())
         .map_err(|_| ApiError::unauthorized("MFA verification failed: USER_NOT_FOUND"))?;
     let Some(user) = state.get_user_cached(uid).await? else {
@@ -244,9 +366,15 @@ async fn complete_mfa(
             "MFA verification failed: USER_NOT_FOUND",
         ));
     };
+    if !user.is_active {
+        return Err(ApiError::unauthorized(
+            "MFA verification failed: ACCOUNT_INACTIVE",
+        ));
+    }
 
     let ch_key = format!("mfa_challenge:{}", req.challenge_id);
-    let Some(mut challenge) = state.cache.get_json(&ch_key).await else {
+    let attempts_key = format!("mfa_attempts:{}", req.challenge_id);
+    let Some(challenge) = state.cache.get_json(&ch_key).await else {
         return Err(ApiError::unauthorized(
             "MFA verification failed: MFA_CHALLENGE_DOES_NOT_EXIST",
         ));
@@ -261,10 +389,22 @@ async fn complete_mfa(
         .get("expires_at")
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    let rem_ttl = (exp - Utc::now().timestamp()).max(1) as u64;
     if Utc::now().timestamp() > exp {
         let _ = state.cache.consume_json(&ch_key).await;
+        state.cache.delete_key(&attempts_key).await;
         return Err(ApiError::unauthorized(
             "MFA verification failed: MFA_CHALLENGE_EXPIRED",
+        ));
+    }
+
+    // Atomic attempt cap (`INCR` / write lock): prevents parallel brute-force bypasses.
+    let attempt_num = state.cache.increment_counter(&attempts_key, rem_ttl).await;
+    if attempt_num > 5 {
+        let _ = state.cache.consume_json(&ch_key).await;
+        state.cache.delete_key(&attempts_key).await;
+        return Err(ApiError::unauthorized(
+            "MFA verification failed: MFA_ATTEMPTS_EXCEEDED",
         ));
     }
 
@@ -279,79 +419,70 @@ async fn complete_mfa(
         ));
     };
 
-    let mut verified = state.mfa.verify_totp_now(&secret, &req.code, 1);
-    if !verified {
-        let stored_backups: Vec<String> = meta
-            .get("backup_codes")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let (ok, remaining) = state
-            .mfa
-            .verify_and_consume_backup_code(&req.code, &stored_backups);
-        if ok {
-            verified = true;
-            meta.insert("backup_codes".into(), json!(remaining));
-            let _ = state
-                .store
-                .update_user(
-                    uid,
-                    UpdateUserInput {
-                        metadata: Some(Value::Object(meta)),
-                        ..Default::default()
-                    },
-                )
-                .await;
+    let mut verified = false;
+    let mut totp_replayed = false;
+    if let Some(step) = state.mfa.verify_totp_step_now(&secret, &req.code, 1) {
+        if state.store.record_mfa_totp_step(uid, step as i64).await? {
             state.cache.invalidate_user_cache(uid, true).await;
+            verified = true;
+        } else {
+            totp_replayed = true;
+            state
+                .metrics
+                .record_security_event("WARNING", "MFA_TOTP_REPLAY_ATTEMPT");
+        }
+    }
+
+    if !verified && !totp_replayed {
+        ensure_legacy_backup_codes_migrated(&state, uid, &mut meta).await?;
+        let code_hash = state.mfa.hash_backup_code(&req.code);
+        if state.store.consume_mfa_backup_code(uid, &code_hash).await? {
+            verified = true;
         }
     }
 
     if !verified {
-        let attempts = challenge
-            .get("attempts")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            + 1;
-        if attempts >= 5 {
+        if attempt_num >= 5 {
             let _ = state.cache.consume_json(&ch_key).await;
+            state.cache.delete_key(&attempts_key).await;
             return Err(ApiError::unauthorized(
                 "MFA verification failed: MFA_ATTEMPTS_EXCEEDED",
             ));
         }
-        challenge["attempts"] = json!(attempts);
-        let rem_ttl = (exp - Utc::now().timestamp()).max(1) as u64;
-        state.cache.set_json(&ch_key, &challenge, rem_ttl).await;
-        return Err(ApiError::unauthorized(
-            "MFA verification failed: INVALID_MFA_CODE",
-        ));
+        return Err(ApiError::unauthorized(if totp_replayed {
+            "MFA verification failed: MFA_CODE_ALREADY_USED"
+        } else {
+            "MFA verification failed: INVALID_MFA_CODE"
+        }));
     }
 
-    // Consume challenge on success
-    let _ = state.cache.consume_json(&ch_key).await;
+    // Atomically consume the challenge BEFORE minting tokens so parallel winners cannot
+    // mint multiple token pairs from one MFA challenge.
+    let Some(consumed) = state.cache.consume_json(&ch_key).await else {
+        return Err(ApiError::unauthorized(
+            "MFA verification failed: MFA_CHALLENGE_DOES_NOT_EXIST",
+        ));
+    };
+    state.cache.delete_key(&attempts_key).await;
+    if consumed.get("user_id").and_then(Value::as_str) != Some(req.user_id.trim()) {
+        return Err(ApiError::unauthorized(
+            "MFA verification failed: CHALLENGE_USER_MISMATCH",
+        ));
+    }
 
     let uid_str = user.id.to_string();
     let mut claims = Map::new();
     claims.insert("roles".into(), json!(user.roles));
+    claims.insert("tv".into(), json!(user.token_version));
     let (access_token, refresh_token) = {
         let jwt = state.jwt.read().await;
-        (
-            jwt.create_access_token(
-                &uid_str,
-                Some(claims.clone()),
-                state.config.access_token_expire_minutes * 60,
-            )?,
-            jwt.create_refresh_token(
-                &uid_str,
-                Some(claims),
-                state.config.refresh_token_expire_days * 86400,
-                None,
-            )?,
-        )
+        jwt.create_token_pair(
+            &uid_str,
+            Some(claims),
+            state.config.access_token_expire_minutes * 60,
+            state.config.refresh_token_expire_days * 86400,
+            None,
+        )?
     };
     let session_id = state
         .cache

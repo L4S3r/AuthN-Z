@@ -5,11 +5,12 @@ declare(strict_types=1);
 namespace L4s3r\AuthNZ;
 
 use Closure;
+use InvalidArgumentException;
 use RuntimeException;
 
 /**
  * Framework-agnostic / Laravel-compatible middleware authenticating incoming HTTP requests
- * against Auth N&Z JWKS (+ optional RFC 7662 introspection & role check).
+ * against Auth N&Z JWKS (+ optional RFC 7662 introspection & global/workspace role check).
  */
 final class Middleware
 {
@@ -17,7 +18,19 @@ final class Middleware
         private readonly JwksVerifier $verifier,
         private readonly ?AuthNZClient $client = null,
         private readonly ?string $requiredRole = null,
+        private readonly ?string $requiredWorkspaceRole = null,
+        private readonly ?string $workspaceId = null,
+        private readonly bool $introspect = false,
     ) {
+        if ($this->introspect && $this->client === null) {
+            throw new InvalidArgumentException('introspect=true requires a configured AuthNZClient.');
+        }
+        if ($this->requiredRole !== null && !Claims::isKnownRole($this->requiredRole)) {
+            throw new InvalidArgumentException("Unknown requiredRole '{$this->requiredRole}'.");
+        }
+        if ($this->requiredWorkspaceRole !== null && !Claims::isKnownWorkspaceRole($this->requiredWorkspaceRole)) {
+            throw new InvalidArgumentException("Unknown requiredWorkspaceRole '{$this->requiredWorkspaceRole}'.");
+        }
     }
 
     /**
@@ -25,7 +38,7 @@ final class Middleware
      *
      * @throws RuntimeException with HTTP status code (401 or 403) on failure.
      */
-    public function authenticate(?string $authorizationHeader, ?string $cookieToken = null): Claims
+    public function authenticate(?string $authorizationHeader, ?string $cookieToken = null, ?string $workspaceIdOverride = null): Claims
     {
         $token = null;
         if ($authorizationHeader !== null && preg_match('/^Bearer\s+(.+)$/i', trim($authorizationHeader), $m)) {
@@ -41,7 +54,7 @@ final class Middleware
         try {
             $claims = $this->verifier->verifyAccessToken($token);
         } catch (\Throwable $e) {
-            throw new RuntimeException($e->getMessage(), 401, $e);
+            throw new RuntimeException('Invalid or expired token.', 401, $e);
         }
 
         if ($this->client !== null) {
@@ -53,6 +66,13 @@ final class Middleware
 
         if ($this->requiredRole !== null && !$claims->hasRole($this->requiredRole)) {
             throw new RuntimeException("Missing required role '{$this->requiredRole}'.", 403);
+        }
+
+        if ($this->requiredWorkspaceRole !== null) {
+            $targetWs = $workspaceIdOverride ?? $this->workspaceId;
+            if ($targetWs === null || !$claims->hasWorkspaceRole($targetWs, $this->requiredWorkspaceRole)) {
+                throw new RuntimeException("Missing required workspace role '{$this->requiredWorkspaceRole}'.", 403);
+            }
         }
 
         return $claims;

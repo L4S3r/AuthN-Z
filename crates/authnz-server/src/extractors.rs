@@ -2,7 +2,7 @@ use authnz_core::{
     etag::{generate_etag, if_none_match_matches},
     TokenClaims, TokenType,
 };
-use authnz_store::UserRecord;
+use authnz_store::{RevocationCheck, UserRecord};
 use axum::{
     extract::FromRequestParts,
     http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode},
@@ -10,10 +10,28 @@ use axum::{
     Json,
 };
 use serde_json::Value;
+use std::net::IpAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{cookies::extract_cookie, http_error::ApiError, AppState};
+use crate::{config::AppConfig, cookies::extract_cookie, http_error::ApiError, AppState};
+
+/// Internal header populated strictly by `client_ip_middleware` after stripping any client-supplied value.
+pub(crate) static RESOLVED_CLIENT_IP_HEADER: axum::http::HeaderName =
+    axum::http::HeaderName::from_static("x-authnz-internal-client-ip");
+
+/// Check whether a JWT was issued before the user's `tokens_valid_after` floor or `token_version`.
+pub fn is_token_invalidated_for_user(claims: &TokenClaims, user: &UserRecord) -> bool {
+    if claims.iat < user.tokens_valid_after.timestamp() {
+        return true;
+    }
+    if let Some(tv) = claims.extra.get("tv").and_then(Value::as_i64) {
+        if tv < user.token_version {
+            return true;
+        }
+    }
+    false
+}
 
 /// Authenticated principal extracted from `Authorization: Bearer` or `access_token` cookie.
 #[derive(Debug, Clone)]
@@ -30,11 +48,28 @@ impl AuthPrincipal {
             )
         })?;
 
-        if state.cache.is_token_revoked(&token).await {
-            state.metrics.record_token_validation("revoked");
-            return Err(ApiError::unauthorized(
-                "Invalid or expired token: TOKEN_REVOKED",
-            ));
+        match state.cache.check_token_revoked(&token).await {
+            RevocationCheck::Revoked => {
+                state.metrics.record_token_validation("revoked");
+                return Err(ApiError::unauthorized(
+                    "Invalid or expired token: TOKEN_REVOKED",
+                ));
+            }
+            RevocationCheck::BackendError(_) => {
+                state.metrics.record_cache_error("revocation_check");
+                state
+                    .metrics
+                    .record_security_event("CRITICAL", "REVOCATION_BACKEND_ERROR");
+                if state.config.revocation_fail_closed {
+                    return Err(ApiError::custom(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "REVOCATION_UNAVAILABLE",
+                        "Service Unavailable",
+                        "Token revocation store is temporarily unavailable.",
+                    ));
+                }
+            }
+            RevocationCheck::Active => {}
         }
 
         let claims = match state.jwt.read().await.decode_and_verify(&token) {
@@ -63,18 +98,52 @@ impl AuthPrincipal {
             ));
         }
 
-        if state.cache.is_token_revoked(&claims.jti).await {
-            state.metrics.record_token_validation("revoked");
-            return Err(ApiError::unauthorized(
-                "Invalid or expired token: TOKEN_REVOKED",
-            ));
-        }
-        if let Some(ref fid) = claims.family_id {
-            if state.cache.is_family_revoked(fid).await {
+        match state.cache.check_token_revoked(&claims.jti).await {
+            RevocationCheck::Revoked => {
                 state.metrics.record_token_validation("revoked");
                 return Err(ApiError::unauthorized(
                     "Invalid or expired token: TOKEN_REVOKED",
                 ));
+            }
+            RevocationCheck::BackendError(_) => {
+                state.metrics.record_cache_error("revocation_check");
+                state
+                    .metrics
+                    .record_security_event("CRITICAL", "REVOCATION_BACKEND_ERROR");
+                if state.config.revocation_fail_closed {
+                    return Err(ApiError::custom(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "REVOCATION_UNAVAILABLE",
+                        "Service Unavailable",
+                        "Token revocation store is temporarily unavailable.",
+                    ));
+                }
+            }
+            RevocationCheck::Active => {}
+        }
+        if let Some(ref fid) = claims.family_id {
+            match state.cache.check_family_revoked(fid).await {
+                RevocationCheck::Revoked => {
+                    state.metrics.record_token_validation("revoked");
+                    return Err(ApiError::unauthorized(
+                        "Invalid or expired token: TOKEN_REVOKED",
+                    ));
+                }
+                RevocationCheck::BackendError(_) => {
+                    state.metrics.record_cache_error("revocation_family_check");
+                    state
+                        .metrics
+                        .record_security_event("CRITICAL", "REVOCATION_BACKEND_ERROR");
+                    if state.config.revocation_fail_closed {
+                        return Err(ApiError::custom(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "REVOCATION_UNAVAILABLE",
+                            "Service Unavailable",
+                            "Token revocation store is temporarily unavailable.",
+                        ));
+                    }
+                }
+                RevocationCheck::Active => {}
             }
         }
 
@@ -87,6 +156,12 @@ impl AuthPrincipal {
         if !user.is_active {
             return Err(ApiError::unauthorized(
                 "Invalid or expired token: ACCOUNT_INACTIVE",
+            ));
+        }
+        if is_token_invalidated_for_user(&claims, &user) {
+            state.metrics.record_token_validation("revoked");
+            return Err(ApiError::unauthorized(
+                "Invalid or expired token: TOKEN_REVOKED",
             ));
         }
 
@@ -158,12 +233,52 @@ pub fn conditional_json_response(
     resp
 }
 
+/// Resolve the true client IP address from the socket peer address and (only when
+/// `config.trusted_proxy_headers` is enabled) the right-most untrusted hop in `X-Forwarded-For`.
+pub fn resolve_client_ip(
+    config: &AppConfig,
+    peer_ip: Option<IpAddr>,
+    headers: &HeaderMap,
+) -> String {
+    if config.trusted_proxy_headers {
+        let mut xff_entries: Vec<String> = Vec::new();
+        for val in headers.get_all("x-forwarded-for") {
+            if let Ok(raw) = val.to_str() {
+                for part in raw.split(',') {
+                    let clean = part.trim();
+                    if !clean.is_empty() {
+                        xff_entries.push(clean.to_string());
+                    }
+                }
+            }
+        }
+        if !xff_entries.is_empty() {
+            let hops = config.trusted_proxy_hops.max(1);
+            let idx = xff_entries.len().saturating_sub(hops);
+            return xff_entries[idx].clone();
+        }
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return real_ip.to_string();
+        }
+    }
+
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+/// Read the middleware-verified client IP (never reads raw spoofable `X-Forwarded-For`).
 pub fn client_ip_from_headers(headers: &HeaderMap) -> String {
     headers
-        .get("x-forwarded-for")
+        .get(&RESOLVED_CLIENT_IP_HEADER)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(|s| s.trim().to_string())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(String::from)
         .unwrap_or_else(|| "127.0.0.1".to_string())
 }

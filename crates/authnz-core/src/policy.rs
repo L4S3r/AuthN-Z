@@ -50,14 +50,32 @@ impl DeclarativePolicyEngine {
             role_hierarchy = doc
                 .role_hierarchy
                 .into_iter()
-                .map(|(k, v)| (k.to_lowercase(), v))
+                .map(|(k, v)| (k.trim().to_lowercase(), v))
                 .collect();
+        }
+        for (role, level) in &role_hierarchy {
+            if role.is_empty() {
+                return Err(AuthNZError::Policy(
+                    "Policy role_hierarchy contains an empty role name.".into(),
+                ));
+            }
+            if *level <= 0 {
+                return Err(AuthNZError::Policy(format!(
+                    "Policy role_hierarchy level for '{role}' must be > 0 (got {level})."
+                )));
+            }
         }
 
         let mut role_permissions = HashMap::new();
         for (name, def) in doc.roles {
+            let norm = name.trim().to_lowercase();
+            if !role_hierarchy.contains_key(&norm) {
+                return Err(AuthNZError::Policy(format!(
+                    "Policy defines permissions for unknown role '{name}' not present in role_hierarchy."
+                )));
+            }
             let perms: HashSet<String> = def.permissions.into_iter().collect();
-            role_permissions.insert(name.to_lowercase(), perms);
+            role_permissions.insert(norm, perms);
         }
 
         let mut hasher = Sha256::new();
@@ -164,17 +182,17 @@ impl DeclarativePolicyEngine {
     }
 
     /// Evaluate role hierarchy comparison (`caller_level >= required_level`).
+    /// Fails closed: unknown `required_role` or unknown `caller_role` always returns `false`.
     pub fn has_role(&self, caller_role: &str, required_role: &str) -> bool {
-        let c_level = self
+        let Some(&r_level) = self
             .role_hierarchy
-            .get(&caller_role.to_lowercase())
-            .copied()
-            .unwrap_or(0);
-        let r_level = self
-            .role_hierarchy
-            .get(&required_role.to_lowercase())
-            .copied()
-            .unwrap_or(0);
+            .get(&required_role.trim().to_lowercase())
+        else {
+            return false;
+        };
+        let Some(&c_level) = self.role_hierarchy.get(&caller_role.trim().to_lowercase()) else {
+            return false;
+        };
         c_level >= r_level
     }
 
@@ -384,4 +402,38 @@ fn default_role_hierarchy() -> HashMap<String, i64> {
         ("editor".into(), 2),
         ("viewer".into(), 1),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_role_fails_closed_for_unknown_roles() {
+        let engine = DeclarativePolicyEngine::built_in_defaults();
+        assert!(engine.has_role("admin", "editor"));
+        assert!(engine.has_role("ADMIN", "viewer"));
+        assert!(!engine.has_role("viewer", "admin"));
+
+        // Unknown required role MUST be denied even for superadmin
+        assert!(!engine.has_role("superadmin", "admn"));
+        assert!(!engine.has_role("viewer", ""));
+        // Unknown caller role MUST be denied even for lowest role
+        assert!(!engine.has_role("guest", "viewer"));
+        assert!(!engine.has_role("unknown", "unknown"));
+    }
+
+    #[test]
+    fn from_json_str_validates_role_hierarchy_and_defined_roles() {
+        let bad_level = r#"{"role_hierarchy":{"viewer":0},"roles":{}}"#;
+        assert!(DeclarativePolicyEngine::from_json_str(bad_level).is_err());
+
+        let unknown_role_perm =
+            r#"{"role_hierarchy":{"viewer":1},"roles":{"admn":{"permissions":["*"]}}}"#;
+        assert!(DeclarativePolicyEngine::from_json_str(unknown_role_perm).is_err());
+
+        let valid =
+            r#"{"role_hierarchy":{"viewer":1},"roles":{"viewer":{"permissions":["tasks:read"]}}}"#;
+        assert!(DeclarativePolicyEngine::from_json_str(valid).is_ok());
+    }
 }
