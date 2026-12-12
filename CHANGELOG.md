@@ -5,6 +5,13 @@ All notable changes to `l4s3r-authnz` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.1](https://github.com/L4S3r/AuthN-Z/compare/v3.0.0...v3.0.1) (2026-12-12)
+
+
+### Bug Fixes
+
+* **build:** publish releases to PyPI (manylinux wheel tag and release-please dispatch) ([#5](https://github.com/L4S3r/AuthN-Z/issues/5)) ([8f8458b](https://github.com/L4S3r/AuthN-Z/commit/8f8458b76ffa34c53fd98f1cba68e91a2da78386))
+
 ## [3.0.0](https://github.com/L4S3r/AuthN-Z/compare/v2.1.0...v3.0.0) (2026-12-12)
 
 

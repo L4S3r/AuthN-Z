@@ -1,6 +1,6 @@
 [package]
 name = "authnz-wasm"
-version = "3.0.0"
+version = "3.0.1"
 edition = "2021"
 license = "MIT"
 description = "Verify-only WebAssembly (wasm-bindgen) Auth N&Z bindings for edge runtimes (Cloudflare Workers, Deno, Browsers)."
