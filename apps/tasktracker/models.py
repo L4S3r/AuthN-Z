@@ -16,6 +16,7 @@ from sqlalchemy import (
     Index,
     String,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -58,13 +59,18 @@ class Task(Base):
 
 
 class TeamMember(Base):
-    """Legacy system-wide team member and invitation registry."""
+    """Workspace-scoped team member and invitation registry."""
 
     __tablename__ = "team_members"
-    __table_args__ = (Index("idx_tm_invite_token", "invite_token"),)
+    __table_args__ = (
+        Index("idx_tm_invite_token", "invite_token"),
+        Index("idx_tm_workspace_id", "workspace_id"),
+        UniqueConstraint("workspace_id", "email", name="uq_team_members_workspace_email"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    workspace_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
+    email: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     role: Mapped[str] = mapped_column(String(50), nullable=False, default="viewer", server_default="viewer")
     department: Mapped[str] = mapped_column(String(100), nullable=False, default="General", server_default="General")
