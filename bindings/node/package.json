@@ -1,6 +1,6 @@
 {
   "name": "@l4s3r/authnz",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "Native Node.js bindings (napi-rs) for the Auth N&Z Rust IAM core.",
   "license": "MIT",
   "main": "index.js",
