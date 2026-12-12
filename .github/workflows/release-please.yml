@@ -14,9 +14,32 @@ jobs:
   release-please:
     name: Create / Update Release PR & CHANGELOG.md
     runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
       - name: Run release-please
-        uses: googleapis/release-please-action@v4
+        id: release
+        uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+
+  # Tags and releases created by release-please use GITHUB_TOKEN, and GitHub does not start
+  # other workflows from events created with that token, so publish.yml never ran for them.
+  # `workflow_dispatch` is the exception, so dispatch publish.yml on the new tag. The run's
+  # ref is then `refs/tags/<tag>`, which satisfies publish.yml's tag check, the `pypi`
+  # environment's `v*` tag rule, and the PyPI trusted publisher (workflow `publish.yml`).
+  dispatch-publish:
+    name: Dispatch publish workflow for the new release
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Run publish.yml on ${{ needs.release-please.outputs.tag_name }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+        run: gh workflow run publish.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG_NAME"
