@@ -183,6 +183,7 @@ export class AuthNZBrowserClient {
   private readonly fetchImpl: typeof fetch;
   private readonly credentialsContainer?: CredentialsContainer;
   private readonly defaultHeaders: Record<string, string>;
+  private readonly allowedOrigins: Set<string>;
   private readonly tabId: string;
 
   private state: AuthState = {
@@ -223,7 +224,7 @@ export class AuthNZBrowserClient {
   readonly mfa: {
     setup: () => Promise<MfaSetupResponse>;
     verifySetup: (code: string) => Promise<Record<string, unknown>>;
-    disable: () => Promise<Record<string, unknown>>;
+    disable: (input?: { password?: string; code?: string }) => Promise<Record<string, unknown>>;
     complete: (input: MfaCompleteInput) => Promise<AuthSuccessResult>;
   };
 
@@ -342,6 +343,25 @@ export class AuthNZBrowserClient {
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.credentialsContainer = options.credentialsContainer;
     this.defaultHeaders = { ...(options.defaultHeaders ?? {}) };
+    this.allowedOrigins = new Set<string>();
+    try {
+      const baseOrigin = new URL(this.baseUrl).origin;
+      if (baseOrigin && baseOrigin !== "null") {
+        this.allowedOrigins.add(baseOrigin);
+      }
+    } catch {
+      // ignore invalid baseUrl (handled at request time)
+    }
+    for (const rawOrigin of options.allowedOrigins ?? []) {
+      try {
+        const parsed = new URL(rawOrigin);
+        if (parsed.origin && parsed.origin !== "null") {
+          this.allowedOrigins.add(parsed.origin);
+        }
+      } catch {
+        // ignore invalid origin entry
+      }
+    }
     this.tabId = randomId();
 
     const syncTabs = options.syncTabs ?? true;
@@ -428,9 +448,10 @@ export class AuthNZBrowserClient {
         this.etagCache.delete("/auth/me");
         return res;
       },
-      disable: async () => {
+      disable: async (input) => {
         const res = await this.requestJson<Record<string, unknown>>("/auth/mfa/disable", {
           method: "POST",
+          body: input ? { password: input.password, code: input.code } : undefined,
         });
         this.etagCache.delete("/auth/me");
         this.etagCache.delete("/auth/trusted-devices");
@@ -978,6 +999,12 @@ export class AuthNZBrowserClient {
         const headers = new Headers(this.defaultHeaders);
         headers.set("Accept", "application/json");
         headers.set("Content-Type", "application/json");
+        if (!headers.has("x-csrf-token")) {
+          const csrf = this.readBrowserCookie("csrf_token");
+          if (csrf) {
+            headers.set("X-CSRF-Token", csrf);
+          }
+        }
 
         const body =
           this.authMode === "token" && storedRefresh
@@ -1116,12 +1143,19 @@ export class AuthNZBrowserClient {
 
   /**
    * Authenticated `fetch` wrapper for calling your own resource APIs or Auth N&Z endpoints.
-   * Automatically attaches `Authorization: Bearer <accessToken>` (when present) and configured
-   * `credentials`, and retries once on `401` after deduplicated single-flight token refresh.
+   * Attaches `Authorization: Bearer <accessToken>`, `X-CSRF-Token`, and configured `credentials`,
+   * and retries once on `401` after deduplicated single-flight token refresh **only** when the
+   * target URL's origin is in `allowedOrigins` (defaults to `baseUrl`'s origin). Requests to
+   * third-party origins are passed straight through untouched to prevent credential leakage.
    */
   async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
-    const url =
-      typeof input === "string" && input.startsWith("/") ? `${this.baseUrl}${input}` : input;
+    const isRelativePath =
+      typeof input === "string" && input.startsWith("/") && !input.startsWith("//");
+    const url = isRelativePath ? `${this.baseUrl}${input}` : input;
+
+    if (!this.isOriginAllowed(url)) {
+      return this.fetchImpl(input, init);
+    }
 
     const buildInit = (accessToken: string | null): RequestInit => {
       const headers = new Headers(this.defaultHeaders);
@@ -1132,6 +1166,16 @@ export class AuthNZBrowserClient {
       }
       if (accessToken && !headers.has("authorization")) {
         headers.set("Authorization", `Bearer ${accessToken}`);
+      }
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (
+        (method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE") &&
+        !headers.has("x-csrf-token")
+      ) {
+        const csrf = this.readBrowserCookie("csrf_token");
+        if (csrf) {
+          headers.set("X-CSRF-Token", csrf);
+        }
       }
       return {
         ...init,
@@ -1179,6 +1223,40 @@ export class AuthNZBrowserClient {
 
   // ── Internal helpers ────────────────────────────────────────────────────────
 
+  private isOriginAllowed(target: string | URL | Request): boolean {
+    const raw =
+      typeof target === "string" ? target : target instanceof URL ? target.toString() : target.url;
+    try {
+      const parsed = new URL(raw, this.baseUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        return false;
+      }
+      return this.allowedOrigins.has(parsed.origin);
+    } catch {
+      return false;
+    }
+  }
+
+  private readBrowserCookie(name: string): string | null {
+    if (typeof globalThis.document === "undefined" || typeof globalThis.document.cookie !== "string") {
+      return null;
+    }
+    for (const pair of globalThis.document.cookie.split(";")) {
+      const idx = pair.indexOf("=");
+      if (idx > 0 && pair.slice(0, idx).trim() === name) {
+        const val = pair.slice(idx + 1).trim();
+        if (val) {
+          try {
+            return decodeURIComponent(val);
+          } catch {
+            return val;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
   private async requestJson<T = Record<string, unknown>>(
     path: string,
     opts: RequestOptions = {},
@@ -1198,6 +1276,19 @@ export class AuthNZBrowserClient {
       }
       if (useAuth && accessToken && !headers.has("authorization")) {
         headers.set("Authorization", `Bearer ${accessToken}`);
+      }
+      const upperMethod = method.toUpperCase();
+      if (
+        (upperMethod === "POST" ||
+          upperMethod === "PUT" ||
+          upperMethod === "PATCH" ||
+          upperMethod === "DELETE") &&
+        !headers.has("x-csrf-token")
+      ) {
+        const csrf = this.readBrowserCookie("csrf_token");
+        if (csrf) {
+          headers.set("X-CSRF-Token", csrf);
+        }
       }
       if (useEtag && !opts.force) {
         const cached = this.etagCache.get(path);

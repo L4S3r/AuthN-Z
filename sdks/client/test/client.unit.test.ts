@@ -112,6 +112,7 @@ test("Single-flight refresh mutex prevents duplicate /auth/refresh under concurr
 
   const client = createAuthNZClient({
     baseUrl: "https://auth.example.test",
+    allowedOrigins: ["https://api.example.test"],
     authMode: "token",
     storage: memoryStorage(),
     autoRefresh: false,
@@ -669,4 +670,151 @@ test("React 18/19 bindings (AuthNZProvider, useAuth, SSR snapshot) and Vue 3 bin
   assert.equal(scopeDisposers.length, 1);
   for (const d of scopeDisposers) d();
   vueClient.destroy();
+});
+
+test("Cookie mode propagates X-CSRF-Token from document.cookie on mutating requests and refresh", async () => {
+  const prevDoc = (globalThis as unknown as { document?: unknown }).document;
+  (globalThis as unknown as { document?: { cookie: string } }).document = {
+    cookie: "theme=dark; csrf_token=csrf_tok_wave3_abc123; other=1",
+  };
+
+  try {
+    const captured: Array<{ method: string; url: string; csrf: string | null }> = [];
+    const freshAt = makeFakeJwt({ sub: "u-csrf", exp: Math.floor(Date.now() / 1000) + 900 });
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const headers = new Headers(init?.headers);
+      captured.push({ method, url, csrf: headers.get("x-csrf-token") });
+
+      if (url.endsWith("/auth/me")) {
+        return jsonResponse({
+          status: "SUCCESS",
+          user: { id: "u-csrf", username: "cuser", email: "c@example.com", roles: ["viewer"] },
+        });
+      }
+      if (url.endsWith("/workspaces")) {
+        return jsonResponse({ status: "SUCCESS", workspace: { id: "ws-1", name: "Demo" } }, 201);
+      }
+      if (url.endsWith("/auth/refresh")) {
+        return jsonResponse({ status: "SUCCESS", access_token: freshAt });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    const client = createAuthNZClient({
+      baseUrl: "https://auth.csrf.test",
+      authMode: "cookie",
+      autoRefresh: false,
+      syncTabs: false,
+      fetch: mockFetch,
+    });
+
+    await client.getMe();
+    await client.workspaces.create({ name: "Demo" });
+    await client.refresh();
+    await client.fetch("https://auth.csrf.test/custom-action", { method: "DELETE" });
+
+    assert.equal(captured[0]?.method, "GET");
+    assert.equal(captured[0]?.csrf, null);
+    assert.equal(captured[1]?.method, "POST");
+    assert.equal(captured[1]?.csrf, "csrf_tok_wave3_abc123");
+    assert.equal(captured[2]?.url.endsWith("/auth/refresh"), true);
+    assert.equal(captured[2]?.csrf, "csrf_tok_wave3_abc123");
+    assert.equal(captured[3]?.method, "DELETE");
+    assert.equal(captured[3]?.csrf, "csrf_tok_wave3_abc123");
+    client.destroy();
+  } finally {
+    if (prevDoc === undefined) {
+      delete (globalThis as unknown as { document?: unknown }).document;
+    } else {
+      (globalThis as unknown as { document?: unknown }).document = prevDoc;
+    }
+  }
+});
+
+test("client.fetch() never leaks Bearer, CSRF, credentials, or triggers refresh for untrusted origins", async () => {
+  const prevDoc = (globalThis as unknown as { document?: unknown }).document;
+  (globalThis as unknown as { document?: { cookie: string } }).document = {
+    cookie: "csrf_token=secret_csrf_value",
+  };
+
+  try {
+    const validAt = makeFakeJwt({ sub: "u-origin", exp: Math.floor(Date.now() / 1000) + 900 });
+    let refreshCalls = 0;
+    const seen: Array<{ url: string; auth: string | null; csrf: string | null; creds?: RequestCredentials }> = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers);
+      seen.push({
+        url,
+        auth: headers.get("authorization"),
+        csrf: headers.get("x-csrf-token"),
+        creds: init?.credentials,
+      });
+
+      if (url.endsWith("/auth/login")) {
+        return jsonResponse({
+          status: "SUCCESS",
+          user_id: "u-origin",
+          access_token: validAt,
+          refresh_token: "rt_origin",
+          user: { id: "u-origin", username: "orig", email: "orig@example.com", roles: ["viewer"] },
+        });
+      }
+      if (url.endsWith("/auth/refresh")) {
+        refreshCalls += 1;
+        return jsonResponse({ status: "SUCCESS", access_token: validAt });
+      }
+      if (url.startsWith("https://evil.thirdparty.test/")) {
+        return jsonResponse({ detail: "unauthorized" }, 401);
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    const client = createAuthNZClient({
+      baseUrl: "https://auth.origin.test",
+      allowedOrigins: ["https://api.origin.test"],
+      authMode: "token",
+      credentials: "include",
+      autoRefresh: false,
+      syncTabs: false,
+      fetch: mockFetch,
+    });
+
+    await client.login({ identifier: "orig@example.com", password: "pw" });
+
+    // Allowed secondary origin receives Authorization, CSRF (on POST), and credentials
+    await client.fetch("https://api.origin.test/v1/items", { method: "POST" });
+    // Third-party absolute URL & protocol-relative URL must NOT receive any credentials or trigger refresh on 401
+    const evilResp = await client.fetch("https://evil.thirdparty.test/steal", { method: "POST" });
+    assert.equal(evilResp.status, 401);
+    await client.fetch("//evil.thirdparty.test/proto-rel", { method: "POST" });
+
+    assert.equal(refreshCalls, 0, "401 from untrusted origin must never trigger token refresh");
+    const apiCall = seen.find((s) => s.url === "https://api.origin.test/v1/items");
+    assert.equal(apiCall?.auth, `Bearer ${validAt}`);
+    assert.equal(apiCall?.csrf, "secret_csrf_value");
+    assert.equal(apiCall?.creds, "include");
+
+    const evilCall = seen.find((s) => s.url === "https://evil.thirdparty.test/steal");
+    assert.equal(evilCall?.auth, null);
+    assert.equal(evilCall?.csrf, null);
+    assert.equal(evilCall?.creds, undefined);
+
+    const protoRelCall = seen.find((s) => s.url === "//evil.thirdparty.test/proto-rel");
+    assert.equal(protoRelCall?.auth, null);
+    assert.equal(protoRelCall?.csrf, null);
+    assert.equal(protoRelCall?.creds, undefined);
+
+    client.destroy();
+  } finally {
+    if (prevDoc === undefined) {
+      delete (globalThis as unknown as { document?: unknown }).document;
+    } else {
+      (globalThis as unknown as { document?: unknown }).document = prevDoc;
+    }
+  }
 });

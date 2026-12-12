@@ -7,8 +7,8 @@ require "uri"
 module AuthNZ
   # Zero-dependency Ruby HTTP client for RFC 7662 introspection and /authz/check.
   class Client
-    def initialize(base_url, client_id: nil, client_secret: nil)
-      @base_url = base_url.chomp("/")
+    def initialize(base_url, client_id: nil, client_secret: nil, allow_insecure_http: false)
+      @base_url = JwksVerifier.validate_base_url(base_url, allow_insecure_http: allow_insecure_http)
       @client_id = client_id
       @client_secret = client_secret
     end

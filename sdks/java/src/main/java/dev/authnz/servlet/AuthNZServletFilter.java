@@ -12,10 +12,11 @@ import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.util.function.Function;
 
 /**
  * Jakarta Servlet / Spring Boot 3 Filter verifying Auth N&Z EdDSA tokens
- * (and optional RFC 7662 revocation + minimum role) with RFC 7807 JSON errors.
+ * (and optional RFC 7662 revocation + minimum global/workspace role) with RFC 7807 JSON errors.
  */
 public final class AuthNZServletFilter implements Filter {
     public static final String CLAIMS_ATTRIBUTE = "authnz.claims";
@@ -23,11 +24,46 @@ public final class AuthNZServletFilter implements Filter {
     private final JwksVerifier verifier;
     private final AuthNZClient client;
     private final String requiredRole;
+    private final String requiredWorkspaceRole;
+    private final Function<HttpServletRequest, String> workspaceIdExtractor;
 
     public AuthNZServletFilter(JwksVerifier verifier, AuthNZClient client, String requiredRole) {
+        this(verifier, client, requiredRole, null, null, false);
+    }
+
+    public AuthNZServletFilter(
+        JwksVerifier verifier,
+        AuthNZClient client,
+        String requiredRole,
+        String requiredWorkspaceRole,
+        Function<HttpServletRequest, String> workspaceIdExtractor
+    ) {
+        this(verifier, client, requiredRole, requiredWorkspaceRole, workspaceIdExtractor, false);
+    }
+
+    public AuthNZServletFilter(
+        JwksVerifier verifier,
+        AuthNZClient client,
+        String requiredRole,
+        String requiredWorkspaceRole,
+        Function<HttpServletRequest, String> workspaceIdExtractor,
+        boolean introspect
+    ) {
+        if (introspect && client == null) {
+            throw new IllegalArgumentException("introspect=true requires a non-null AuthNZClient.");
+        }
+        if (requiredRole != null && !requiredRole.isEmpty() && !AuthNZClaims.isKnownRole(requiredRole)) {
+            throw new IllegalArgumentException("Unknown requiredRole: " + requiredRole);
+        }
+        if (requiredWorkspaceRole != null && !requiredWorkspaceRole.isEmpty()
+            && !AuthNZClaims.isKnownWorkspaceRole(requiredWorkspaceRole)) {
+            throw new IllegalArgumentException("Unknown requiredWorkspaceRole: " + requiredWorkspaceRole);
+        }
         this.verifier = verifier;
         this.client = client;
         this.requiredRole = requiredRole;
+        this.requiredWorkspaceRole = requiredWorkspaceRole;
+        this.workspaceIdExtractor = workspaceIdExtractor;
     }
 
     @Override
@@ -46,7 +82,7 @@ public final class AuthNZServletFilter implements Filter {
         try {
             claims = verifier.verifyAccessToken(token);
         } catch (Exception ex) {
-            writeProblem(res, 401, "INVALID_TOKEN", "Unauthorized", ex.getMessage());
+            writeProblem(res, 401, "INVALID_TOKEN", "Unauthorized", "Invalid or expired token.");
             return;
         }
 
@@ -57,7 +93,7 @@ public final class AuthNZServletFilter implements Filter {
                     return;
                 }
             } catch (Exception ex) {
-                writeProblem(res, 503, "INTROSPECT_FAILED", "Service Unavailable", ex.getMessage());
+                writeProblem(res, 503, "INTROSPECT_FAILED", "Service Unavailable", "Token verification service unavailable.");
                 return;
             }
         }
@@ -65,6 +101,20 @@ public final class AuthNZServletFilter implements Filter {
         if (requiredRole != null && !requiredRole.isEmpty() && !claims.hasRole(requiredRole)) {
             writeProblem(res, 403, "FORBIDDEN", "Forbidden", "Missing required role: " + requiredRole);
             return;
+        }
+
+        if (requiredWorkspaceRole != null && !requiredWorkspaceRole.isEmpty()) {
+            String targetWs = workspaceIdExtractor != null ? workspaceIdExtractor.apply(req) : null;
+            if (targetWs == null || !claims.hasWorkspaceRole(targetWs, requiredWorkspaceRole)) {
+                writeProblem(
+                    res,
+                    403,
+                    "FORBIDDEN",
+                    "Forbidden",
+                    "Missing required workspace role: " + requiredWorkspaceRole
+                );
+                return;
+            }
         }
 
         req.setAttribute(CLAIMS_ATTRIBUTE, claims);
