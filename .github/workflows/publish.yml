@@ -153,6 +153,9 @@ jobs:
     needs: [build-python-wheels, build-python-sdist]
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
     runs-on: ubuntu-latest
+    # Precondition: ensure a `pypi` GitHub environment exists in repository settings
+    # and the PyPI Trusted Publisher entry names `pypi` before cutting a release.
+    environment: pypi
     permissions:
       id-token: write # Required for PyPI Trusted Publishing (OIDC)
     steps:
