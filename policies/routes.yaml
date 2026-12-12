@@ -1,7 +1,9 @@
 # Auth N&Z Forward-Auth Route-to-Permission Mapping (used by GET /authz/forward)
 # Reverse proxies (Nginx auth_request, Traefik ForwardAuth, Caddy forward_auth, Envoy ext_authz)
 # pass X-Forwarded-Method and X-Forwarded-Uri (or X-Original-URI) to GET /authz/forward.
-# Rules are evaluated top-to-bottom; first match wins. Unmatched routes require valid auth only.
+# Rules are evaluated top-to-bottom; first match wins.
+# Unmatched routes: allowed for any authenticated user when FORWARD_AUTH_DEFAULT_DENY=false;
+# denied (403) when FORWARD_AUTH_DEFAULT_DENY=true (the production default).
 routes:
   - method: GET
     path: /public/*

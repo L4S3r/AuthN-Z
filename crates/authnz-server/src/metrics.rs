@@ -9,6 +9,7 @@ struct MetricState {
     security_events: HashMap<(String, String), u64>,
     http_requests: HashMap<(String, String, u16), u64>,
     http_latencies: HashMap<(String, String), f64>,
+    cache_errors: HashMap<String, u64>,
     active_sessions: u64,
 }
 
@@ -80,6 +81,12 @@ impl MetricsCollector {
         }
     }
 
+    pub fn record_cache_error(&self, operation: &str) {
+        if let Ok(mut g) = self.state.lock() {
+            *g.cache_errors.entry(operation.to_lowercase()).or_insert(0) += 1;
+        }
+    }
+
     pub fn render_prometheus(&self) -> String {
         let uptime = self.start_time.elapsed().as_secs();
         let mut lines = Vec::new();
@@ -135,6 +142,14 @@ impl MetricsCollector {
             for ((method, path), total) in &g.http_latencies {
                 lines.push(format!(
                     "authnz_http_request_duration_seconds_total{{method=\"{method}\",path=\"{path}\"}} {total:.6}"
+                ));
+            }
+
+            lines.push("# HELP authnz_cache_errors_total Total Redis/ephemeral cache backend errors partitioned by operation.".to_string());
+            lines.push("# TYPE authnz_cache_errors_total counter".to_string());
+            for (op, count) in &g.cache_errors {
+                lines.push(format!(
+                    "authnz_cache_errors_total{{operation=\"{op}\"}} {count}"
                 ));
             }
         }

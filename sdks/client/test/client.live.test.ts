@@ -133,7 +133,7 @@ test("Live Auth N&Z Rust server E2E: auth, ETag 304, auto-refresh, MFA, passkey/
       });
       assert.equal(completed.status, "SUCCESS");
       assert.equal(mfaClient.getState().status, "authenticated");
-      await mfaClient.mfa.disable();
+      await mfaClient.mfa.disable({ password });
       await mfaClient.logout();
     } finally {
       mfaClient.destroy();

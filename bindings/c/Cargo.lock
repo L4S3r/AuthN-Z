@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "authnz-core"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "authnz-ffi"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "authnz-core",
  "serde_json",

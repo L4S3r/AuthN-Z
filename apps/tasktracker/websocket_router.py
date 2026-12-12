@@ -9,7 +9,8 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import logging
-from typing import Any, Dict, Optional, Set
+import time
+from typing import Any, Dict, Optional, Set, Tuple
 import urllib.parse
 import uuid
 
@@ -45,8 +46,14 @@ class ConnectionManager:
         self.redis_client = redis_client
         self.node_id = node_id or NODE_ID
 
-    async def connect(self, websocket: WebSocket, workspace_id: str, user_id: str):
-        await websocket.accept()
+    async def connect(
+        self,
+        websocket: WebSocket,
+        workspace_id: str,
+        user_id: str,
+        subprotocol: Optional[str] = None,
+    ):
+        await websocket.accept(subprotocol=subprotocol)
         self.active_workspace_connections.setdefault(workspace_id, set()).add(websocket)
         self.active_user_connections.setdefault(user_id, set()).add(websocket)
 
@@ -208,14 +215,61 @@ async def create_and_push_notification(
     return payload
 
 
+WS_RECHECK_INTERVAL_SECONDS = 60.0
+
+
+def _extract_ws_token(
+    websocket: WebSocket, query_token: Optional[str]
+) -> Tuple[Optional[str], Optional[str], bool]:
+    """Extract WebSocket access token from Authorization header, Sec-WebSocket-Protocol, cookie, or (non-prod only) query.
+
+    Returns `(token, accepted_subprotocol, used_cookie)`.
+    """
+    auth_hdr = websocket.headers.get("authorization") or ""
+    if auth_hdr.lower().startswith("bearer "):
+        tok = auth_hdr[7:].strip()
+        if tok:
+            return tok, None, False
+
+    proto_hdr = websocket.headers.get("sec-websocket-protocol") or ""
+    if proto_hdr:
+        parts = [p.strip() for p in proto_hdr.split(",") if p.strip()]
+        if len(parts) >= 2 and parts[0].lower() == "bearer":
+            return parts[1], parts[0], False
+
+    cookie_tok = websocket.cookies.get("access_token")
+    if cookie_tok:
+        return cookie_tok, None, True
+
+    if query_token:
+        if settings.is_production:
+            logger.warning("Rejected WebSocket ?token= query parameter in production.")
+            return None, None, False
+        logger.warning("Deprecated WebSocket ?token= query parameter used in non-production mode.")
+        return query_token, None, False
+
+    return None, None, False
+
+
+def _is_ws_origin_permitted(websocket: WebSocket, used_cookie: bool) -> bool:
+    """Validate WebSocket `Origin` header against TaskTracker's configured CORS allowlist."""
+    origin = websocket.headers.get("origin")
+    if origin:
+        return settings.is_origin_allowed(origin)
+    # Browsers always send Origin; reject missing Origin for cookie-authenticated sockets in production.
+    if used_cookie and settings.is_production:
+        return False
+    return True
+
+
 @router.websocket("/ws/workspaces/{workspace_id}")
 async def workspace_websocket(
     websocket: WebSocket,
     workspace_id: str,
     token: Optional[str] = Query(None),
 ):
-    raw_token = token or websocket.cookies.get("access_token")
-    if not raw_token:
+    raw_token, accepted_subprotocol, used_cookie = _extract_ws_token(websocket, token)
+    if not raw_token or not _is_ws_origin_permitted(websocket, used_cookie):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
@@ -227,7 +281,8 @@ async def workspace_websocket(
         return
 
     user_id = claims["sub"]
-    if not has_role(claims.get("roles") or [], "superadmin"):
+    is_superadmin = has_role(claims.get("roles") or [], "superadmin")
+    if not is_superadmin:
         try:
             workspaces = await authnz_client.list_workspaces(clean_token)
             if not any(str(w.get("id")) == str(workspace_id) for w in workspaces):
@@ -237,9 +292,38 @@ async def workspace_websocket(
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
             return
 
-    await ws_manager.connect(websocket, workspace_id, user_id)
+    exp_ts = int(claims.get("exp") or 0)
+    await ws_manager.connect(websocket, workspace_id, user_id, subprotocol=accepted_subprotocol)
     try:
         while True:
-            await websocket.receive_text()
+            now_ts = time.time()
+            remaining = exp_ts - now_ts
+            if remaining <= 0:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token expired")
+                return
+            wait_secs = min(remaining, WS_RECHECK_INTERVAL_SECONDS)
+            try:
+                await asyncio.wait_for(websocket.receive_text(), timeout=wait_secs)
+            except asyncio.TimeoutError:
+                if time.time() >= exp_ts:
+                    await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Token expired")
+                    return
+                if not is_superadmin:
+                    try:
+                        workspaces = await authnz_client.list_workspaces(clean_token)
+                        if not any(str(w.get("id")) == str(workspace_id) for w in workspaces):
+                            await websocket.close(
+                                code=status.WS_1008_POLICY_VIOLATION,
+                                reason="Workspace access revoked",
+                            )
+                            return
+                    except Exception:
+                        await websocket.close(
+                            code=status.WS_1008_POLICY_VIOLATION,
+                            reason="Session revalidation failed",
+                        )
+                        return
     except WebSocketDisconnect:
+        pass
+    finally:
         ws_manager.disconnect(websocket, workspace_id, user_id)

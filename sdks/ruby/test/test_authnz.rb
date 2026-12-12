@@ -16,12 +16,29 @@ class AuthNZTest < Minitest::Test
     assert AuthNZ::Webhooks.verify(secret, msg_id, ts, body, sig, tolerance_secs: 300, now_secs: ts + 10)
     refute AuthNZ::Webhooks.verify(secret, msg_id, ts, body, sig, tolerance_secs: 300, now_secs: ts + 500)
     refute AuthNZ::Webhooks.verify(secret, msg_id, ts, '{"tampered":true}', sig, tolerance_secs: 300, now_secs: ts)
+    refute AuthNZ::Webhooks.verify(secret, msg_id, ts, body, sig, tolerance_secs: 0, now_secs: ts + 999)
+
+    replay = AuthNZ::Webhooks::ReplayCache.new
+    assert AuthNZ::Webhooks.verify(secret, msg_id, ts, body, sig, tolerance_secs: 300, now_secs: ts + 5, replay_cache: replay)
+    refute AuthNZ::Webhooks.verify(secret, msg_id, ts, body, sig, tolerance_secs: 300, now_secs: ts + 6, replay_cache: replay)
+
+    assert_raises(ArgumentError) { AuthNZ::JwksVerifier.new("http://auth.remote.example") }
+    AuthNZ::JwksVerifier.new("http://localhost:8000")
+    AuthNZ::JwksVerifier.new("http://auth.remote.example", allow_insecure_http: true)
   end
 
   def test_role_hierarchy
-    claims = AuthNZ::Claims.new(sub: "u-1", roles: ["developer"])
+    claims = AuthNZ::Claims.new(sub: "u-1", roles: ["developer"], workspace_id: "ws-1", workspace_role: "admin")
     assert claims.has_role?("viewer")
     refute claims.has_role?("admin")
+    refute claims.has_role?("admn")
+    refute AuthNZ::Claims.new(sub: "u-s", roles: ["superadmin"]).has_role?("admn")
+    refute AuthNZ::Claims.new(sub: "u-g", roles: ["guest"]).has_role?("viewer")
+    assert claims.has_workspace_role?("ws-1", "admin")
+    assert claims.has_workspace_role?("ws-1", "editor")
+    refute claims.has_workspace_role?("ws-2", "viewer")
+    refute claims.has_workspace_role?("ws-1", "admn")
+    assert AuthNZ::Claims.new(sub: "u-s", roles: ["superadmin"]).has_workspace_role?("ws-2", "admin")
   end
 
   def test_live_rust_server_if_configured

@@ -61,6 +61,9 @@ def live_base_url() -> str:
             "FRONTEND_URL": "http://localhost:3000",
             "AUTHNZ_ISSUER_URL": base_url,
             "JWT_USE_ED25519": "true",
+            "ARGON2_MEMORY_COST_KIB": "4096",
+            "ARGON2_TIME_COST": "1",
+            "ARGON2_PARALLELISM": "1",
             "AUTHNZ_TEST_OUTBOX_FILE": outbox_path,
         }
     )

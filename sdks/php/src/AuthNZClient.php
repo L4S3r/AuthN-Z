@@ -15,8 +15,9 @@ final class AuthNZClient
         string $baseUrl,
         private readonly ?string $clientId = null,
         private readonly ?string $clientSecret = null,
+        bool $allowInsecureHttp = false,
     ) {
-        $this->baseUrl = rtrim($baseUrl, '/');
+        $this->baseUrl = JwksVerifier::validateBaseUrl($baseUrl, $allowInsecureHttp);
     }
 
     /** @return array<string, mixed> */
@@ -62,6 +63,8 @@ final class AuthNZClient
                 'header' => implode("\r\n", $headers) . "\r\n",
                 'content' => $body,
                 'timeout' => 5,
+                'follow_location' => 0,
+                'max_redirects' => 0,
             ],
         ]);
         $res = @file_get_contents($url, false, $ctx);

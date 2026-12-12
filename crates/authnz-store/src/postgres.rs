@@ -90,6 +90,9 @@ fn row_to_user(row: &sqlx::postgres::PgRow) -> UserRecord {
         created_at: row.get("created_at"),
         roles,
         metadata: row.get("metadata"),
+        tokens_valid_after: row.get("tokens_valid_after"),
+        token_version: row.get("token_version"),
+        mfa_last_totp_step: row.get("mfa_last_totp_step"),
     }
 }
 
@@ -269,7 +272,7 @@ impl IdentityStore for PostgresStore {
         let row = sqlx::query(
             "INSERT INTO users (id, username, email, hashed_password, is_active, roles, metadata) \
              VALUES ($1, $2, $3, $4, $5, $6, $7) \
-             RETURNING id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata",
+             RETURNING id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata, tokens_valid_after, token_version, mfa_last_totp_step",
         )
         .bind(id)
         .bind(&clean_username)
@@ -287,7 +290,7 @@ impl IdentityStore for PostgresStore {
 
     async fn get_user_by_id(&self, id: Uuid) -> Result<Option<UserRecord>> {
         let row = sqlx::query(
-            "SELECT id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata \
+            "SELECT id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata, tokens_valid_after, token_version, mfa_last_totp_step \
              FROM users WHERE id = $1",
         )
         .bind(id)
@@ -303,7 +306,7 @@ impl IdentityStore for PostgresStore {
             return Ok(None);
         }
         let row = sqlx::query(
-            "SELECT id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata \
+            "SELECT id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata, tokens_valid_after, token_version, mfa_last_totp_step \
              FROM users WHERE LOWER(username) = $1 OR LOWER(email) = $1 LIMIT 1",
         )
         .bind(&clean)
@@ -361,7 +364,7 @@ impl IdentityStore for PostgresStore {
     ) -> Result<Vec<UserRecord>> {
         let rows = if let Some(active) = is_active {
             sqlx::query(
-                "SELECT id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata \
+                "SELECT id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata, tokens_valid_after, token_version, mfa_last_totp_step \
                  FROM users WHERE is_active = $1 ORDER BY created_at ASC",
             )
             .bind(active)
@@ -370,7 +373,7 @@ impl IdentityStore for PostgresStore {
             .map_err(map_sqlx_err)?
         } else {
             sqlx::query(
-                "SELECT id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata \
+                "SELECT id, username, email, hashed_password, is_active, email_verified_at, created_at, roles, metadata, tokens_valid_after, token_version, mfa_last_totp_step \
                  FROM users ORDER BY created_at ASC",
             )
             .fetch_all(&self.pool)
@@ -395,6 +398,152 @@ impl IdentityStore for PostgresStore {
         .await
         .map_err(map_sqlx_err)?;
         Ok(res.rows_affected() > 0)
+    }
+
+    async fn revoke_all_user_tokens(&self, user_id: Uuid) -> Result<(DateTime<Utc>, i64)> {
+        let row = sqlx::query(
+            "UPDATE users \
+             SET tokens_valid_after = NOW(), token_version = token_version + 1 \
+             WHERE id = $1 \
+             RETURNING tokens_valid_after, token_version",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        if let Some(r) = row {
+            Ok((r.get("tokens_valid_after"), r.get("token_version")))
+        } else {
+            Ok((Utc::now(), 1))
+        }
+    }
+
+    async fn record_mfa_totp_step(&self, user_id: Uuid, step: i64) -> Result<bool> {
+        let res = sqlx::query(
+            "UPDATE users SET mfa_last_totp_step = $2 \
+             WHERE id = $1 AND (mfa_last_totp_step IS NULL OR mfa_last_totp_step < $2)",
+        )
+        .bind(user_id)
+        .bind(step)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn reset_mfa_totp_step(&self, user_id: Uuid) -> Result<()> {
+        sqlx::query("UPDATE users SET mfa_last_totp_step = NULL WHERE id = $1")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn replace_mfa_backup_codes(&self, user_id: Uuid, code_hashes: &[String]) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        sqlx::query("DELETE FROM user_mfa_backup_codes WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        for h in code_hashes {
+            sqlx::query(
+                "INSERT INTO user_mfa_backup_codes (id, user_id, code_hash) VALUES ($1, $2, $3)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(user_id)
+            .bind(h)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        }
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(())
+    }
+
+    async fn migrate_legacy_mfa_backup_codes(
+        &self,
+        user_id: Uuid,
+        code_hashes: &[String],
+    ) -> Result<bool> {
+        if code_hashes.is_empty() {
+            return Ok(false);
+        }
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_err)?;
+        let meta: Option<Value> =
+            sqlx::query_scalar("SELECT metadata FROM users WHERE id = $1 FOR UPDATE")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        let Some(meta_val) = meta else {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(false);
+        };
+        let has_legacy = meta_val
+            .as_object()
+            .and_then(|m| m.get("backup_codes"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if !has_legacy {
+            tx.commit().await.map_err(map_sqlx_err)?;
+            return Ok(false);
+        }
+        let existing_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_mfa_backup_codes WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+        if existing_count == 0 {
+            for h in code_hashes {
+                sqlx::query(
+                    "INSERT INTO user_mfa_backup_codes (id, user_id, code_hash) VALUES ($1, $2, $3)",
+                )
+                .bind(Uuid::new_v4())
+                .bind(user_id)
+                .bind(h)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_err)?;
+            }
+        }
+        sqlx::query("UPDATE users SET metadata = metadata - 'backup_codes' WHERE id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_err)?;
+        tx.commit().await.map_err(map_sqlx_err)?;
+        Ok(existing_count == 0)
+    }
+
+    async fn consume_mfa_backup_code(&self, user_id: Uuid, code_hash: &str) -> Result<bool> {
+        let row = sqlx::query(
+            "DELETE FROM user_mfa_backup_codes \
+             WHERE id = ( \
+                 SELECT id FROM user_mfa_backup_codes \
+                 WHERE user_id = $1 AND code_hash = $2 \
+                 LIMIT 1 \
+             ) \
+             RETURNING id",
+        )
+        .bind(user_id)
+        .bind(code_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_err)?;
+        Ok(row.is_some())
+    }
+
+    async fn count_mfa_backup_codes(&self, user_id: Uuid) -> Result<usize> {
+        let cnt: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM user_mfa_backup_codes WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(map_sqlx_err)?;
+        Ok(cnt.max(0) as usize)
     }
 
     async fn create_verification_token(

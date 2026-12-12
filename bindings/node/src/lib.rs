@@ -3,9 +3,9 @@
 use authnz_core::{
     etag::generate_etag,
     policy::DeclarativePolicyEngine,
-    token::{verify_token_with_jwks, Jwks},
+    token::{verify_access_token_with_jwks, Jwks},
     webhook::{sign_webhook, verify_webhook_signature},
-    HashAlgorithm, MfaService, PasswordHasher, PasswordHasherConfig,
+    AuthNZError, HashAlgorithm, MfaService, PasswordHasher, PasswordHasherConfig,
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
@@ -15,6 +15,88 @@ fn to_napi_err(err: impl std::fmt::Display) -> Error {
     Error::from_reason(err.to_string())
 }
 
+fn to_token_napi_err(err: AuthNZError) -> Error {
+    match err {
+        AuthNZError::TokenExpired(msg) => Error::from_reason(format!("TOKEN_EXPIRED: {msg}")),
+        other => Error::from_reason(format!("INVALID_TOKEN: {other}")),
+    }
+}
+
+pub struct HashPasswordTask {
+    plain_password: String,
+    algorithm: Option<String>,
+}
+
+#[napi]
+impl Task for HashPasswordTask {
+    type Output = String;
+    type JsValue = String;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let pw = std::mem::take(&mut self.plain_password);
+        let algo = match self.algorithm.as_deref() {
+            Some(a) => HashAlgorithm::parse(a).map_err(to_napi_err)?,
+            None => HashAlgorithm::Argon2id,
+        };
+        let hasher = PasswordHasher::new(PasswordHasherConfig {
+            default_algorithm: algo,
+            ..Default::default()
+        })
+        .map_err(to_napi_err)?;
+        hasher.hash_owned(pw, Some(algo)).map_err(to_napi_err)
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+pub struct VerifyPasswordTask {
+    plain_password: String,
+    hashed_password: String,
+}
+
+#[napi]
+impl Task for VerifyPasswordTask {
+    type Output = bool;
+    type JsValue = bool;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let pw = std::mem::take(&mut self.plain_password);
+        let hasher = PasswordHasher::new(PasswordHasherConfig::default()).map_err(to_napi_err)?;
+        Ok(hasher.verify_owned(pw, &self.hashed_password))
+    }
+
+    fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(output)
+    }
+}
+
+/// Non-blocking password hashing on the Node.js libuv worker threadpool (recommended).
+#[napi]
+pub fn hash_password_async(
+    plain_password: String,
+    algorithm: Option<String>,
+) -> AsyncTask<HashPasswordTask> {
+    AsyncTask::new(HashPasswordTask {
+        plain_password,
+        algorithm,
+    })
+}
+
+/// Non-blocking password verification on the Node.js libuv worker threadpool (recommended).
+#[napi]
+pub fn verify_password_async(
+    plain_password: String,
+    hashed_password: String,
+) -> AsyncTask<VerifyPasswordTask> {
+    AsyncTask::new(VerifyPasswordTask {
+        plain_password,
+        hashed_password,
+    })
+}
+
+/// Synchronous password hashing (blocks the Node.js event loop; prefer `hashPasswordAsync`).
 #[napi]
 pub fn hash_password(plain_password: String, algorithm: Option<String>) -> Result<String> {
     let algo = match algorithm.as_deref() {
@@ -26,19 +108,36 @@ pub fn hash_password(plain_password: String, algorithm: Option<String>) -> Resul
         ..Default::default()
     })
     .map_err(to_napi_err)?;
-    hasher.hash(&plain_password, Some(algo)).map_err(to_napi_err)
+    hasher
+        .hash_owned(plain_password, Some(algo))
+        .map_err(to_napi_err)
 }
 
+/// Synchronous password verification (blocks the Node.js event loop; prefer `verifyPasswordAsync`).
 #[napi]
 pub fn verify_password(plain_password: String, hashed_password: String) -> Result<bool> {
     let hasher = PasswordHasher::new(PasswordHasherConfig::default()).map_err(to_napi_err)?;
-    Ok(hasher.verify(&plain_password, &hashed_password))
+    Ok(hasher.verify_owned(plain_password, &hashed_password))
 }
 
+/// Verify an EdDSA access JWT (`type == "access"`, `OKP`/`Ed25519` only) against JWKS JSON,
+/// with optional `expectedIssuer` and `expectedAudience` checks.
+/// Rejects with `TOKEN_EXPIRED:` or `INVALID_TOKEN:` error prefixes.
 #[napi]
-pub fn verify_jwt_with_jwks(token: String, jwks_json: String) -> Result<String> {
+pub fn verify_jwt_with_jwks(
+    token: String,
+    jwks_json: String,
+    expected_issuer: Option<String>,
+    expected_audience: Option<String>,
+) -> Result<String> {
     let jwks: Jwks = serde_json::from_str(&jwks_json).map_err(to_napi_err)?;
-    let claims = verify_token_with_jwks(&token, &jwks).map_err(to_napi_err)?;
+    let claims = verify_access_token_with_jwks(
+        &token,
+        &jwks,
+        expected_issuer.as_deref(),
+        expected_audience.as_deref(),
+    )
+    .map_err(to_token_napi_err)?;
     serde_json::to_string(&claims).map_err(to_napi_err)
 }
 
@@ -66,13 +165,14 @@ pub fn verify_standard_webhook(
     signature_header: String,
     tolerance_secs: Option<i64>,
 ) -> bool {
+    let effective_tolerance = tolerance_secs.filter(|t| *t > 0).unwrap_or(300);
     verify_webhook_signature(
         &secret,
         &msg_id,
         timestamp_secs,
         &payload,
         &signature_header,
-        tolerance_secs.unwrap_or(300),
+        effective_tolerance,
         None,
     )
 }

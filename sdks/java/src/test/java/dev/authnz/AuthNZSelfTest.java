@@ -21,11 +21,37 @@ public final class AuthNZSelfTest {
         assertTrue(WebhookVerifier.verify(secret, msgId, ts, body, sig, 300, ts + 10), "valid webhook");
         assertTrue(!WebhookVerifier.verify(secret, msgId, ts, body, sig, 300, ts + 500), "expired webhook");
         assertTrue(!WebhookVerifier.verify(secret, msgId, ts, "{\"tampered\":true}", sig, 300, ts), "tampered webhook");
+        // Wave 4: tolerance <= 0 defaults to 300s + ReplayCache rejects duplicates
+        assertTrue(!WebhookVerifier.verify(secret, msgId, ts, body, sig, 0, ts + 999), "tolerance 0 defaults to 300s");
+        WebhookVerifier.ReplayCache replay = new WebhookVerifier.ReplayCache();
+        assertTrue(WebhookVerifier.verify(secret, "msg_replay_j1", ts, body, WebhookVerifier.sign(secret, "msg_replay_j1", ts, body), 300, ts + 5, replay), "first delivery accepted");
+        assertTrue(!WebhookVerifier.verify(secret, "msg_replay_j1", ts, body, WebhookVerifier.sign(secret, "msg_replay_j1", ts, body), 300, ts + 6, replay), "duplicate delivery rejected");
 
-        // 2. Role hierarchy
-        AuthNZClaims mockClaims = new AuthNZClaims("u-1", 0, 9999999999L, "j1", "access", null, List.of("developer"), null);
+        // Wave 4: HTTPS enforcement for remote hosts
+        boolean rejectedHttp = false;
+        try {
+            new JwksVerifier("http://auth.remote.example");
+        } catch (IllegalArgumentException expected) {
+            rejectedHttp = true;
+        }
+        assertTrue(rejectedHttp, "non-loopback http rejected by default");
+        new JwksVerifier("http://localhost:8000");
+        new JwksVerifier("http://auth.remote.example", java.time.Duration.ofMinutes(5), null, null, java.time.Duration.ofSeconds(30), true);
+
+        // 2. Role hierarchy (fail-closed + workspace isolation)
+        AuthNZClaims mockClaims = new AuthNZClaims("u-1", 0, 9999999999L, "j1", "access", null, List.of("developer"), "ws-1", "admin");
         assertTrue(mockClaims.hasRole("viewer"), "developer >= viewer");
         assertTrue(!mockClaims.hasRole("admin"), "developer < admin");
+        assertTrue(!mockClaims.hasRole("admn"), "unknown required role fails closed");
+        AuthNZClaims superClaims = new AuthNZClaims("u-s", 0, 9999999999L, "j2", "access", null, List.of("superadmin"), null, null);
+        assertTrue(!superClaims.hasRole("admn"), "superadmin still denied for unknown required role");
+        AuthNZClaims guestClaims = new AuthNZClaims("u-g", 0, 9999999999L, "j3", "access", null, List.of("guest"), null, null);
+        assertTrue(!guestClaims.hasRole("viewer"), "unknown caller role fails closed");
+        assertTrue(mockClaims.hasWorkspaceRole("ws-1", "admin"), "workspace admin passes on ws-1");
+        assertTrue(mockClaims.hasWorkspaceRole("ws-1", "editor"), "workspace admin >= editor on ws-1");
+        assertTrue(!mockClaims.hasWorkspaceRole("ws-2", "viewer"), "workspace role isolated to ws-1");
+        assertTrue(!mockClaims.hasWorkspaceRole("ws-1", "admn"), "unknown workspace role fails closed");
+        assertTrue(superClaims.hasWorkspaceRole("ws-2", "admin"), "global superadmin overrides workspace check");
 
         // 3. Optional live Rust server integration
         String baseUrl = System.getenv("AUTHNZ_BASE_URL");

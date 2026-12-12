@@ -1,5 +1,7 @@
 use authnz_core::{device::hash_token_sha256, AuthNZError, TokenType};
-use authnz_store::{CreateUserInput, NewAuditEvent, UpdateUserInput, UserRecord};
+use authnz_store::{
+    ConsumeJtiOutcome, CreateUserInput, NewAuditEvent, RevocationCheck, UpdateUserInput, UserRecord,
+};
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
@@ -20,7 +22,10 @@ use crate::{
         append_auth_cookies, append_clear_auth_cookies, append_clear_trusted_device_cookie,
         append_trusted_device_cookie, extract_cookie,
     },
-    extractors::{client_ip_from_headers, conditional_json_response, AuthPrincipal},
+    extractors::{
+        client_ip_from_headers, conditional_json_response, is_token_invalidated_for_user,
+        AuthPrincipal,
+    },
     http_error::{ApiError, ValidatedJson},
     AppState,
 };
@@ -104,6 +109,8 @@ struct RefreshRequest {
 #[derive(Debug, Deserialize, Default)]
 struct LogoutRequest {
     session_id: Option<String>,
+    #[serde(default)]
+    refresh_token: Option<String>,
     #[serde(default)]
     logout_all_devices: bool,
 }
@@ -248,6 +255,37 @@ async fn register(
         .into_response())
 }
 
+async fn normalize_and_validate_roles(
+    state: &AppState,
+    raw_roles: &[String],
+) -> Result<Vec<String>, ApiError> {
+    let policy = state.policy_engine.read().await;
+    let hierarchy = policy.role_hierarchy();
+    let mut normalized = Vec::new();
+    for raw in raw_roles {
+        let role = raw.trim().to_lowercase();
+        if role.is_empty() {
+            continue;
+        }
+        if !hierarchy.contains_key(&role) {
+            return Err(ApiError::validation(vec![json!({
+                "field": "body -> roles",
+                "message": format!("Unknown role '{raw}'."),
+                "type": "value_error",
+            })]));
+        }
+        if !normalized.contains(&role) {
+            normalized.push(role);
+        }
+    }
+    if normalized.is_empty() {
+        return Err(ApiError::bad_request(
+            "roles must contain at least one valid role.",
+        ));
+    }
+    Ok(normalized)
+}
+
 async fn admin_create_user(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
@@ -262,16 +300,23 @@ async fn admin_create_user(
         ));
     }
 
-    let wants_super = req.roles.iter().any(|r| {
-        matches!(
-            r.trim().to_lowercase().as_str(),
-            "superadmin" | "super-admin" | "super_admin"
-        )
-    });
-    if wants_super && !state.has_global_role(&principal.user, "superadmin").await {
-        return Err(ApiError::forbidden(
-            "Access denied: Superadmin privileges required to grant superadmin role.",
-        ));
+    let normalized_roles = normalize_and_validate_roles(&state, &req.roles).await?;
+    let is_superadmin = state.has_global_role(&principal.user, "superadmin").await;
+    if !is_superadmin {
+        let policy = state.policy_engine.read().await;
+        let admin_level = policy.role_hierarchy().get("admin").copied().unwrap_or(4);
+        let grants_privileged = normalized_roles.iter().any(|r| {
+            policy
+                .role_hierarchy()
+                .get(r)
+                .copied()
+                .is_none_or(|lvl| lvl >= admin_level)
+        });
+        if grants_privileged {
+            return Err(ApiError::forbidden(
+                "Access denied: Superadmin privileges required to grant admin or superadmin roles.",
+            ));
+        }
     }
 
     let hashed_password = state.hash_password_blocking(req.password.clone()).await?;
@@ -282,7 +327,7 @@ async fn admin_create_user(
             email: req.email,
             hashed_password,
             is_active: true,
-            roles: req.roles.clone(),
+            roles: normalized_roles.clone(),
             metadata: json!({
                 "department": req.department,
                 "clearance": req.clearance,
@@ -308,7 +353,7 @@ async fn admin_create_user(
             reason: None,
             ip_address: Some(client_ip),
             user_agent: None,
-            metadata: json!({"new_user_id": user.id.to_string(), "roles": req.roles}),
+            metadata: json!({"new_user_id": user.id.to_string(), "roles": normalized_roles}),
         })
         .await;
 
@@ -386,20 +431,10 @@ async fn admin_update_user(
         }
     }
 
-    let cleaned_roles = req.roles.map(|roles| {
-        roles
-            .into_iter()
-            .map(|r| r.trim().to_lowercase())
-            .filter(|r| !r.is_empty())
-            .collect::<Vec<_>>()
-    });
-    if let Some(ref roles) = cleaned_roles {
-        if roles.is_empty() {
-            return Err(ApiError::bad_request(
-                "roles must contain at least one role.",
-            ));
-        }
-    }
+    let cleaned_roles = match req.roles {
+        Some(ref roles) => Some(normalize_and_validate_roles(&state, roles).await?),
+        None => None,
+    };
 
     state
         .store
@@ -413,6 +448,9 @@ async fn admin_update_user(
         )
         .await?;
 
+    if req.is_active == Some(false) || cleaned_roles.is_some() {
+        let _ = state.store.revoke_all_user_tokens(target.id).await;
+    }
     state.cache.invalidate_user_cache(target.id, true).await;
     if req.is_active == Some(false) {
         state
@@ -486,7 +524,7 @@ async fn login(
 
     let user_opt = state.get_user_by_identifier_cached(&clean_ident).await?;
     let Some(user) = user_opt else {
-        // Timing-pad dummy check
+        // Timing-pad dummy check prevents account existence enumeration
         let _ = state
             .verify_password_blocking(req.password.clone(), DUMMY_BCRYPT_HASH.to_string())
             .await;
@@ -495,48 +533,42 @@ async fn login(
     };
 
     if !user.is_active {
+        // Timing-pad dummy check for inactive accounts as well (#13)
+        let _ = state
+            .verify_password_blocking(req.password.clone(), DUMMY_BCRYPT_HASH.to_string())
+            .await;
         state.metrics.record_auth_attempt("failed", "password");
         return Err(ApiError::unauthorized("Invalid credentials provided."));
     }
 
-    let uid_str = user.id.to_string();
-    if let Some(lock_secs) = state.cache.is_account_locked(&uid_str).await {
+    // Scope lockout tracking by (user_id, client_ip) to blunt targeted remote lockout DoS,
+    // and return uniform 401 responses without leaking lockout status or remaining attempts.
+    let lockout_key = format!("{}:{client_ip}", user.id);
+    if state.cache.is_account_locked(&lockout_key).await.is_some() {
+        let _ = state
+            .verify_password_blocking(req.password.clone(), DUMMY_BCRYPT_HASH.to_string())
+            .await;
         state.metrics.record_auth_attempt("locked", "password");
-        return Err(ApiError::from_core(AuthNZError::AccountLocked {
-            retry_after_seconds: lock_secs,
-            detail: format!(
-                "Account is temporarily locked due to excessive failed login attempts. Try again in {} minute(s).",
-                (lock_secs / 60).max(1)
-            ),
-        }));
+        return Err(ApiError::unauthorized("Invalid credentials provided."));
     }
 
     let verified = state
         .verify_password_blocking(req.password.clone(), user.hashed_password.clone())
         .await;
     if !verified {
-        let (attempts, _) = state.cache.record_failed_login(&uid_str, 5, 900).await;
+        let (attempts, _) = state.cache.record_failed_login(&lockout_key, 5, 900).await;
         if attempts >= 5 {
             state.metrics.record_auth_attempt("locked", "password");
             state
                 .metrics
                 .record_security_event("CRITICAL", "ACCOUNT_LOCKOUT");
-            return Err(ApiError::from_core(AuthNZError::AccountLocked {
-                retry_after_seconds: 900,
-                detail: "Account is temporarily locked due to excessive failed login attempts. Try again in 15 minute(s).".into(),
-            }));
-        }
-        state.metrics.record_auth_attempt("failed", "password");
-        let remaining = 5u32.saturating_sub(attempts);
-        let detail = if remaining <= 3 && remaining > 0 {
-            format!("Invalid credentials provided. Warning: {remaining} attempt(s) remaining before temporary account lockout.")
         } else {
-            "Invalid credentials provided.".to_string()
-        };
-        return Err(ApiError::unauthorized(detail));
+            state.metrics.record_auth_attempt("failed", "password");
+        }
+        return Err(ApiError::unauthorized("Invalid credentials provided."));
     }
 
-    state.cache.clear_login_failures(&uid_str).await;
+    state.cache.clear_login_failures(&lockout_key).await;
 
     // Email verification enforcement (checked AFTER password verification to prevent enumeration)
     if state.config.require_email_verification && !user.is_email_verified() {
@@ -571,14 +603,33 @@ async fn login(
     issue_login_or_mfa_response(&state, &user, &headers, "password").await
 }
 
-/// Shared MFA check, trusted-device evaluation, JWT/session minting, audit, and cookie helper
-/// used by password login, Magic Link verification, and Email OTP verification.
-pub(crate) async fn issue_login_or_mfa_response(
+/// Outcome of evaluating MFA, trusted-device bypass, and token issuance for a verified user.
+pub(crate) enum LoginOutcome {
+    MfaRequired {
+        challenge_id: String,
+        user_id: String,
+    },
+    Authenticated {
+        access_token: String,
+        refresh_token: String,
+        mfa_skipped: bool,
+        raw_trusted_device: Option<String>,
+        body: Value,
+    },
+}
+
+/// Shared MFA check, trusted-device evaluation, JWT/session minting, audit, and webhook helper
+/// used by password login, Magic Link, Email OTP, OAuth/OIDC, and SAML 2.0 SSO.
+pub(crate) async fn evaluate_login_or_mfa(
     state: &Arc<AppState>,
     user: &UserRecord,
     headers: &HeaderMap,
     auth_method: &str,
-) -> Result<Response, ApiError> {
+) -> Result<LoginOutcome, ApiError> {
+    if !user.is_active {
+        return Err(ApiError::unauthorized("Account is inactive."));
+    }
+
     let client_ip = client_ip_from_headers(headers);
     let user_agent = headers
         .get("user-agent")
@@ -628,7 +679,6 @@ pub(crate) async fn issue_login_or_mfa_response(
                         "user_id": uid_str,
                         "created_at": now.to_rfc3339(),
                         "expires_at": exp.timestamp(),
-                        "attempts": 0,
                     }),
                     300,
                 )
@@ -636,36 +686,25 @@ pub(crate) async fn issue_login_or_mfa_response(
             state
                 .metrics
                 .record_auth_attempt("mfa_required", auth_method);
-            return Ok((
-                StatusCode::OK,
-                Json(json!({
-                    "status": "MFA_REQUIRED",
-                    "challenge_id": challenge_id,
-                    "user_id": uid_str,
-                    "message": "Two-factor authentication code required.",
-                })),
-            )
-                .into_response());
+            return Ok(LoginOutcome::MfaRequired {
+                challenge_id,
+                user_id: uid_str,
+            });
         }
     }
 
     let mut claims = Map::new();
     claims.insert("roles".into(), json!(user.roles));
+    claims.insert("tv".into(), json!(user.token_version));
     let (access_token, refresh_token) = {
         let jwt = state.jwt.read().await;
-        (
-            jwt.create_access_token(
-                &uid_str,
-                Some(claims.clone()),
-                state.config.access_token_expire_minutes * 60,
-            )?,
-            jwt.create_refresh_token(
-                &uid_str,
-                Some(claims),
-                state.config.refresh_token_expire_days * 86400,
-                None,
-            )?,
-        )
+        jwt.create_token_pair(
+            &uid_str,
+            Some(claims),
+            state.config.access_token_expire_minutes * 60,
+            state.config.refresh_token_expire_days * 86400,
+            None,
+        )?
     };
     let session_id = state
         .cache
@@ -725,20 +764,87 @@ pub(crate) async fn issue_login_or_mfa_response(
         }
     }
 
-    let mut resp = (StatusCode::OK, Json(body)).into_response();
-    append_auth_cookies(
-        resp.headers_mut(),
-        &state.config,
-        headers,
-        &access_token,
-        Some(&refresh_token),
-    );
-    if mfa_skipped {
-        if let Some(raw_dev) = presented_dev_token {
-            append_trusted_device_cookie(resp.headers_mut(), &state.config, headers, &raw_dev);
+    Ok(LoginOutcome::Authenticated {
+        access_token,
+        refresh_token,
+        mfa_skipped,
+        raw_trusted_device: if mfa_skipped {
+            presented_dev_token
+        } else {
+            None
+        },
+        body,
+    })
+}
+
+/// Shared HTTP JSON response wrapper around `evaluate_login_or_mfa`.
+pub(crate) async fn issue_login_or_mfa_response(
+    state: &Arc<AppState>,
+    user: &UserRecord,
+    headers: &HeaderMap,
+    auth_method: &str,
+) -> Result<Response, ApiError> {
+    issue_login_or_mfa_response_with_notice(state, user, headers, auth_method, None).await
+}
+
+/// Shared HTTP JSON response wrapper around `evaluate_login_or_mfa` that optionally attaches
+/// a security notice (e.g. when pre-verification linked identities were purged on mailbox proof).
+pub(crate) async fn issue_login_or_mfa_response_with_notice(
+    state: &Arc<AppState>,
+    user: &UserRecord,
+    headers: &HeaderMap,
+    auth_method: &str,
+    notice: Option<&str>,
+) -> Result<Response, ApiError> {
+    match evaluate_login_or_mfa(state, user, headers, auth_method).await? {
+        LoginOutcome::MfaRequired {
+            challenge_id,
+            user_id,
+        } => {
+            let mut payload = json!({
+                "status": "MFA_REQUIRED",
+                "challenge_id": challenge_id,
+                "user_id": user_id,
+                "message": "Two-factor authentication code required.",
+            });
+            if let Some(msg) = notice {
+                payload["identities_purged"] = json!(true);
+                payload["notice"] = json!(msg);
+            }
+            Ok((StatusCode::OK, Json(payload)).into_response())
+        }
+        LoginOutcome::Authenticated {
+            access_token,
+            refresh_token,
+            mfa_skipped,
+            raw_trusted_device,
+            mut body,
+        } => {
+            if let Some(msg) = notice {
+                body["identities_purged"] = json!(true);
+                body["notice"] = json!(msg);
+            }
+            let mut resp = (StatusCode::OK, Json(body)).into_response();
+            append_auth_cookies(
+                resp.headers_mut(),
+                &state.config,
+                headers,
+                &access_token,
+                Some(&refresh_token),
+            );
+            if mfa_skipped {
+                if let Some(raw_dev) = raw_trusted_device {
+                    append_trusted_device_cookie(
+                        resp.headers_mut(),
+                        &state.config,
+                        headers,
+                        &raw_dev,
+                    );
+                }
+            }
+            Ok(resp)
         }
     }
-    Ok(resp)
 }
 
 async fn refresh_tokens(
@@ -747,15 +853,27 @@ async fn refresh_tokens(
     body: Option<Json<RefreshRequest>>,
 ) -> Result<Response, ApiError> {
     let client_ip = client_ip_from_headers(&headers);
-    let raw_token = body
+    let body_token = body
         .and_then(|Json(r)| r.refresh_token)
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| extract_cookie(&headers, "refresh_token"))
-        .ok_or_else(|| {
-            ApiError::unauthorized(
-                "Missing refresh token (refresh_token cookie or payload required).",
-            )
-        })?;
+        .filter(|s| !s.trim().is_empty());
+    let raw_token = if let Some(tok) = body_token {
+        tok
+    } else if let Some(cookie_rt) = extract_cookie(&headers, "refresh_token") {
+        // Cookie-borne refresh requires double-submit CSRF header.
+        if !crate::middleware::verify_csrf_double_submit(&headers) {
+            return Err(ApiError::custom(
+                StatusCode::FORBIDDEN,
+                "CSRF_TOKEN_INVALID",
+                "Forbidden",
+                "Missing or invalid X-CSRF-Token header for cookie-authenticated refresh.",
+            ));
+        }
+        cookie_rt
+    } else {
+        return Err(ApiError::unauthorized(
+            "Missing refresh token (refresh_token cookie or payload required).",
+        ));
+    };
 
     let clean = raw_token.trim().trim_matches('"').trim_matches('\'');
     let claims = match state.jwt.read().await.decode_and_verify(clean) {
@@ -776,62 +894,34 @@ async fn refresh_tokens(
     }
 
     if let Some(ref fid) = claims.family_id {
-        if state.cache.is_family_revoked(fid).await {
-            state
-                .metrics
-                .record_security_event("CRITICAL", "REVOKED_TOKEN_FAMILY_ATTEMPT");
-            let mut resp =
-                ApiError::unauthorized("Token family revoked due to previous security violation.")
-                    .into_response();
-            append_clear_auth_cookies(resp.headers_mut(), &state.config, &headers);
-            return Ok(resp);
+        match state.cache.check_family_revoked(fid).await {
+            RevocationCheck::Revoked => {
+                state
+                    .metrics
+                    .record_security_event("CRITICAL", "REVOKED_TOKEN_FAMILY_ATTEMPT");
+                let mut resp = ApiError::unauthorized(
+                    "Token family revoked due to previous security violation.",
+                )
+                .into_response();
+                append_clear_auth_cookies(resp.headers_mut(), &state.config, &headers);
+                return Ok(resp);
+            }
+            RevocationCheck::BackendError(_) => {
+                state
+                    .metrics
+                    .record_cache_error("revocation_refresh_family");
+                state
+                    .metrics
+                    .record_security_event("CRITICAL", "REVOCATION_BACKEND_ERROR");
+                return Err(ApiError::custom(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "REVOCATION_UNAVAILABLE",
+                    "Service Unavailable",
+                    "Token revocation store is temporarily unavailable; refresh rejected.",
+                ));
+            }
+            RevocationCheck::Active => {}
         }
-    }
-
-    // Refresh token replay detection -> cascade revoke entire token family & all sessions!
-    if state.cache.is_token_revoked(&claims.jti).await {
-        if let Some(ref fid) = claims.family_id {
-            state
-                .cache
-                .revoke_family(fid, (state.config.refresh_token_expire_days * 86400) as u64)
-                .await;
-        }
-        state.cache.delete_all_user_sessions(&claims.sub).await;
-        state
-            .metrics
-            .record_security_event("CRITICAL", "REFRESH_TOKEN_REUSE_DETECTED");
-        let _ = state
-            .store
-            .record_audit(NewAuditEvent {
-                workspace_id: None,
-                event_type: "REFRESH_TOKEN_REUSE_DETECTED".into(),
-                severity: "CRITICAL".into(),
-                subject_id: Some(claims.sub.clone()),
-                action: Some("refresh".into()),
-                resource: Some("auth/refresh".into()),
-                reason: Some("REFRESH_TOKEN_REPLAY".into()),
-                ip_address: Some(client_ip),
-                user_agent: None,
-                metadata: json!({"jti": claims.jti, "family_id": claims.family_id}),
-            })
-            .await;
-
-        crate::webhooks::emit_event(
-            &state,
-            "security.token_theft",
-            json!({
-                "user_id": claims.sub,
-                "jti": claims.jti,
-                "family_id": claims.family_id,
-            }),
-        )
-        .await;
-        let mut resp = ApiError::unauthorized(
-            "Security violation: Refresh token reuse detected. All tokens in this family have been revoked.",
-        )
-        .into_response();
-        append_clear_auth_cookies(resp.headers_mut(), &state.config, &headers);
-        return Ok(resp);
     }
 
     let uid = Uuid::parse_str(&claims.sub)
@@ -848,28 +938,126 @@ async fn refresh_tokens(
         append_clear_auth_cookies(resp.headers_mut(), &state.config, &headers);
         return Ok(resp);
     }
+    if is_token_invalidated_for_user(&claims, &user) {
+        state.metrics.record_token_validation("revoked");
+        let mut resp = ApiError::unauthorized("Refresh token has been revoked.").into_response();
+        append_clear_auth_cookies(resp.headers_mut(), &state.config, &headers);
+        return Ok(resp);
+    }
 
-    // Rotate: revoke consumed refresh jti, mint fresh pair preserving family_id
+    // Atomic single-use rotation (`SET NX EX` / write lock): prevents concurrent refresh races
+    // AND fails closed (503) if the revocation backend errors.
     let remaining_ttl = (claims.exp - Utc::now().timestamp()).max(1) as u64;
-    state.cache.revoke_token(&claims.jti, remaining_ttl).await;
+    match state
+        .cache
+        .try_consume_jti(&claims.jti, remaining_ttl)
+        .await
+    {
+        ConsumeJtiOutcome::Consumed => {}
+        ConsumeJtiOutcome::BackendError(_) => {
+            state
+                .metrics
+                .record_cache_error("revocation_refresh_consume");
+            state
+                .metrics
+                .record_security_event("CRITICAL", "REVOCATION_BACKEND_ERROR");
+            return Err(ApiError::custom(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "REVOCATION_UNAVAILABLE",
+                "Service Unavailable",
+                "Token revocation store is temporarily unavailable; refresh rejected.",
+            ));
+        }
+        ConsumeJtiOutcome::AlreadyConsumed => {
+            if let Some(ref fid) = claims.family_id {
+                if !state
+                    .cache
+                    .revoke_family(fid, (state.config.refresh_token_expire_days * 86400) as u64)
+                    .await
+                {
+                    state.metrics.record_cache_error("revoke_family");
+                }
+            }
+            state.cache.delete_all_user_sessions(&claims.sub).await;
+            state
+                .metrics
+                .record_security_event("CRITICAL", "REFRESH_TOKEN_REUSE_DETECTED");
+            let _ = state
+                .store
+                .record_audit(NewAuditEvent {
+                    workspace_id: None,
+                    event_type: "REFRESH_TOKEN_REUSE_DETECTED".into(),
+                    severity: "CRITICAL".into(),
+                    subject_id: Some(claims.sub.clone()),
+                    action: Some("refresh".into()),
+                    resource: Some("auth/refresh".into()),
+                    reason: Some("REFRESH_TOKEN_REPLAY".into()),
+                    ip_address: Some(client_ip),
+                    user_agent: None,
+                    metadata: json!({"jti": claims.jti, "family_id": claims.family_id}),
+                })
+                .await;
+
+            crate::webhooks::emit_event(
+                &state,
+                "security.token_theft",
+                json!({
+                    "user_id": claims.sub,
+                    "jti": claims.jti,
+                    "family_id": claims.family_id,
+                }),
+            )
+            .await;
+            let mut resp = ApiError::unauthorized(
+                "Security violation: Refresh token reuse detected. All tokens in this family have been revoked.",
+            )
+            .into_response();
+            append_clear_auth_cookies(resp.headers_mut(), &state.config, &headers);
+            return Ok(resp);
+        }
+    }
 
     let mut new_claims = Map::new();
     new_claims.insert("roles".into(), json!(user.roles));
+    new_claims.insert("tv".into(), json!(user.token_version));
+    if let Some(ws_id_str) = claims.extra.get("workspace_id").and_then(Value::as_str) {
+        if let Ok(ws_uuid) = Uuid::parse_str(ws_id_str) {
+            let is_super = state.has_global_role(&user, "superadmin").await;
+            if let Ok(Some(member)) = state
+                .store
+                .get_workspace_member(ws_uuid, Some(user.id), Some(&user.email))
+                .await
+            {
+                if member.status == "active" {
+                    new_claims.insert("workspace_id".into(), json!(ws_id_str));
+                    new_claims.insert("workspace_role".into(), json!(member.role));
+                } else if is_super {
+                    new_claims.insert("workspace_id".into(), json!(ws_id_str));
+                    new_claims.insert("workspace_role".into(), json!("superadmin"));
+                }
+            } else if is_super
+                && state
+                    .store
+                    .get_workspace(ws_id_str)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                new_claims.insert("workspace_id".into(), json!(ws_id_str));
+                new_claims.insert("workspace_role".into(), json!("superadmin"));
+            }
+        }
+    }
     let (new_access, new_refresh) = {
         let jwt = state.jwt.read().await;
-        (
-            jwt.create_access_token(
-                &claims.sub,
-                Some(new_claims.clone()),
-                state.config.access_token_expire_minutes * 60,
-            )?,
-            jwt.create_refresh_token(
-                &claims.sub,
-                Some(new_claims),
-                state.config.refresh_token_expire_days * 86400,
-                claims.family_id.clone(),
-            )?,
-        )
+        jwt.create_token_pair(
+            &claims.sub,
+            Some(new_claims),
+            state.config.access_token_expire_minutes * 60,
+            state.config.refresh_token_expire_days * 86400,
+            claims.family_id.clone(),
+        )?
     };
 
     let mut resp = (
@@ -903,16 +1091,50 @@ async fn logout(
     let ttl = (principal.claims.exp - Utc::now().timestamp()).max(1) as u64;
     state.cache.revoke_token(&principal.claims.jti, ttl).await;
 
+    let refresh_ttl = (state.config.refresh_token_expire_days * 86400).max(60) as u64;
     let mut sessions_deleted = 0u64;
     if req.logout_all_devices {
+        let _ = state.store.revoke_all_user_tokens(principal.user.id).await;
+        state
+            .cache
+            .invalidate_user_cache(principal.user.id, true)
+            .await;
         sessions_deleted = state.cache.delete_all_user_sessions(&uid_str).await;
         let _ = state
             .store
             .revoke_all_trusted_devices(principal.user.id)
             .await;
-    } else if let Some(sid) = req.session_id.as_deref() {
-        if state.cache.delete_session(sid).await {
-            sessions_deleted = 1;
+    } else {
+        // Revoke the access token's family (invalidating its paired refresh token too)
+        if let Some(ref fid) = principal.claims.family_id {
+            state.cache.revoke_family(fid, refresh_ttl).await;
+        }
+        // Also revoke any explicitly supplied or cookie-borne refresh token belonging to this user
+        let presented_refresh = req
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| extract_cookie(&headers, "refresh_token"));
+        if let Some(raw_rt) = presented_refresh {
+            if let Ok(rt_claims) = state.jwt.read().await.decode_and_verify(&raw_rt) {
+                if rt_claims.token_type == TokenType::Refresh && rt_claims.sub == uid_str {
+                    let rt_rem = (rt_claims.exp - Utc::now().timestamp()).max(1) as u64;
+                    state.cache.revoke_token(&rt_claims.jti, rt_rem).await;
+                    if let Some(ref fid) = rt_claims.family_id {
+                        state
+                            .cache
+                            .revoke_family(fid, rt_rem.max(refresh_ttl))
+                            .await;
+                    }
+                }
+            }
+        }
+        if let Some(sid) = req.session_id.as_deref() {
+            if state.cache.delete_session(sid).await {
+                sessions_deleted = 1;
+            }
         }
     }
 
@@ -956,6 +1178,7 @@ async fn forgot_password(
         }));
     }
 
+    let mut dispatched = false;
     if let Some(user) = state.get_user_by_identifier_cached(&clean_email).await? {
         if user.is_active {
             let mut raw = [0u8; 32];
@@ -970,8 +1193,11 @@ async fn forgot_password(
             state
                 .email
                 .spawn_password_reset(user.email.clone(), user.username.clone(), raw_token);
+            dispatched = true;
         }
-    } else {
+    }
+    if !dispatched {
+        // Timing-pad dummy check for both non-existent AND inactive accounts (E6)
         let _ = state
             .verify_password_blocking("dummy_timing_pad".into(), DUMMY_BCRYPT_HASH.into())
             .await;
@@ -1048,10 +1274,23 @@ async fn reset_password(
     };
 
     let uid_str = uid.to_string();
-    // Ensure passwordless / OAuth-provisioned accounts now record `password_set: true`
+    // On first proof of mailbox ownership via password reset, purge any pre-existing unverified
+    // external identities (pre-account hijack defense) and mark email verified.
+    // Also ensure passwordless / OAuth-provisioned accounts record `password_set: true`.
+    let mut identities_purged = false;
     if let Ok(Some(u)) = state.store.get_user_by_id(uid).await {
-        if !u.has_password() {
-            let mut meta = u.metadata.as_object().cloned().unwrap_or_default();
+        if !u.is_email_verified() {
+            identities_purged = crate::routes::oauth::purge_unverified_identities_and_verify_email(
+                &state,
+                &u,
+                &client_ip,
+                "password_reset",
+            )
+            .await?;
+        }
+        let fresh = state.store.get_user_by_id(uid).await?.unwrap_or(u);
+        if !fresh.has_password() {
+            let mut meta = fresh.metadata.as_object().cloned().unwrap_or_default();
             meta.insert("password_set".into(), json!(true));
             let _ = state
                 .store
@@ -1065,19 +1304,30 @@ async fn reset_password(
                 .await;
         }
     }
+    let _ = state.store.revoke_all_user_tokens(uid).await;
     state.cache.invalidate_user_cache(uid, true).await;
     state.cache.delete_all_user_sessions(&uid_str).await;
     state.cache.clear_login_failures(&uid_str).await;
     let _ = state.store.revoke_all_trusted_devices(uid).await;
 
-    let mut resp = (
-        StatusCode::OK,
-        Json(json!({
-            "status": "SUCCESS",
-            "message": "Your password has been successfully reset. Please sign in with your new credentials.",
-        })),
-    )
-        .into_response();
+    let mut payload = json!({
+        "status": "SUCCESS",
+        "message": if identities_purged {
+            format!(
+                "Your password has been successfully reset. Please sign in with your new credentials. {}",
+                crate::routes::oauth::UNVERIFIED_IDENTITIES_PURGED_NOTICE
+            )
+        } else {
+            "Your password has been successfully reset. Please sign in with your new credentials."
+                .to_string()
+        },
+    });
+    if identities_purged {
+        payload["identities_purged"] = json!(true);
+        payload["notice"] = json!(crate::routes::oauth::UNVERIFIED_IDENTITIES_PURGED_NOTICE);
+    }
+
+    let mut resp = (StatusCode::OK, Json(payload)).into_response();
     append_clear_trusted_device_cookie(resp.headers_mut(), &state.config, &headers);
     append_clear_auth_cookies(resp.headers_mut(), &state.config, &headers);
     Ok(resp)
