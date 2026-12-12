@@ -1,6 +1,6 @@
 [package]
 name = "authnz-node"
-version = "2.1.0"
+version = "3.0.0"
 edition = "2021"
 license = "MIT"
 description = "Native Node.js (napi-rs) bindings for the Auth N&Z Rust IAM core."

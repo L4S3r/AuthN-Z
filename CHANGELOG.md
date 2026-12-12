@@ -5,6 +5,17 @@ All notable changes to `l4s3r-authnz` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0](https://github.com/L4S3r/AuthN-Z/compare/v2.1.0...v3.0.0) (2026-12-12)
+
+
+### ⚠ BREAKING CHANGES
+
+* **security:** Run `authnz migrate` before deploying in production; migration 0006_security_hardening.sql adds columns every user query reads.
+
+### Bug Fixes
+
+* **security:** remediate security review findings across server, SDKs, bindings and infra ([#3](https://github.com/L4S3r/AuthN-Z/issues/3)) ([1b0f5ca](https://github.com/L4S3r/AuthN-Z/commit/1b0f5ca670697f75ec68b251ba326cbc85871ab4))
+
 ## [2.1.0](https://github.com/L4S3r/AuthN-Z/compare/v2.0.0...v2.1.0) (2026-12-12)
 
 
