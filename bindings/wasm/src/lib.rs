@@ -3,25 +3,41 @@
 use authnz_core::{
     etag::generate_etag,
     policy::DeclarativePolicyEngine,
-    token::{verify_token_with_jwks, Jwks},
+    token::{verify_access_token_with_jwks, Jwks},
     webhook::verify_webhook_signature,
+    AuthNZError,
 };
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
-/// Verify a JWT (EdDSA/RS256) against a serialized JWKS JSON document.
-/// Returns the verified claims serialized as JSON.
+/// Verify an EdDSA access JWT (`type == "access"`, `OKP`/`Ed25519` only) against a serialized
+/// JWKS JSON document, with optional `expected_issuer` and `expected_audience`.
+/// Returns verified claims JSON or throws a `TOKEN_EXPIRED:` / `INVALID_TOKEN:` error string.
 #[wasm_bindgen]
-pub fn verify_jwt_with_jwks(token: &str, jwks_json: &str) -> Result<String, JsValue> {
+pub fn verify_jwt_with_jwks(
+    token: &str,
+    jwks_json: &str,
+    expected_issuer: Option<String>,
+    expected_audience: Option<String>,
+) -> Result<String, JsValue> {
     let jwks: Jwks = serde_json::from_str(jwks_json)
-        .map_err(|e| JsValue::from_str(&format!("Invalid JWKS JSON: {e}")))?;
-    let claims = verify_token_with_jwks(token, &jwks)
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        .map_err(|e| JsValue::from_str(&format!("INVALID_INPUT: Invalid JWKS JSON: {e}")))?;
+    let claims = verify_access_token_with_jwks(
+        token,
+        &jwks,
+        expected_issuer.as_deref(),
+        expected_audience.as_deref(),
+    )
+    .map_err(|e| match e {
+        AuthNZError::TokenExpired(msg) => JsValue::from_str(&format!("TOKEN_EXPIRED: {msg}")),
+        other => JsValue::from_str(&format!("INVALID_TOKEN: {other}")),
+    })?;
     serde_json::to_string(&claims)
         .map_err(|e| JsValue::from_str(&format!("Claims serialization error: {e}")))
 }
 
 /// Verify a Standard Webhooks `webhook-signature` header using constant-time HMAC-SHA256.
+/// Defaults `tolerance_secs` to `300` when `<= 0` or non-finite (`NaN`/`Infinity`).
 #[wasm_bindgen]
 pub fn verify_standard_webhook(
     secret: &str,
@@ -32,13 +48,21 @@ pub fn verify_standard_webhook(
     tolerance_secs: f64,
     now_secs: f64,
 ) -> bool {
+    if !timestamp_secs.is_finite() || !now_secs.is_finite() {
+        return false;
+    }
+    let effective_tolerance = if tolerance_secs.is_finite() && tolerance_secs > 0.0 {
+        tolerance_secs as i64
+    } else {
+        300
+    };
     verify_webhook_signature(
         secret,
         msg_id,
         timestamp_secs as i64,
         payload,
         signature_header,
-        tolerance_secs as i64,
+        effective_tolerance,
         Some(now_secs as i64),
     )
 }
