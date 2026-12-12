@@ -293,10 +293,13 @@ async def test_admin_signing_key_endpoints_and_live_rotation(contract_client):
     assert pyjwt.get_unverified_header(fresh_token)["kid"] == rotated_kid
 
     new_jwk = next(k for k in jwks if k["kid"] == rotated_kid)
+    issuer = (await contract_client.get("/.well-known/openid-configuration")).json()["issuer"]
     decoded = pyjwt.decode(
         fresh_token,
         OKPAlgorithm.from_jwk(json.dumps(new_jwk)),
         algorithms=["EdDSA"],
+        issuer=issuer,
+        audience=issuer,
     )
     assert decoded["sub"] == user_id
 
@@ -567,7 +570,14 @@ async def test_oauth21_m2m_and_enterprise_sso_discovery(contract_client):
     jwks = (await contract_client.get("/.well-known/jwks.json")).json()["keys"]
     hdr = pyjwt.get_unverified_header(m2m_jwt)
     jwk = next(k for k in jwks if k["kid"] == hdr["kid"])
-    decoded = pyjwt.decode(m2m_jwt, OKPAlgorithm.from_jwk(json.dumps(jwk)), algorithms=["EdDSA"])
+    # No `audience` was requested, so the token carries the server's default audience (the issuer).
+    decoded = pyjwt.decode(
+        m2m_jwt,
+        OKPAlgorithm.from_jwk(json.dumps(jwk)),
+        algorithms=["EdDSA"],
+        issuer=disc["issuer"],
+        audience=disc["issuer"],
+    )
     assert decoded["sub"] == f"client:{cid}"
     assert decoded["token_use"] == "m2m"
 
