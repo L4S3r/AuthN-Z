@@ -25,7 +25,9 @@ use serde_json::{json, Value};
 use crate::{
     extractors::client_ip_from_headers,
     http_error::{ApiError, ValidatedJson},
-    routes::auth::issue_login_or_mfa_response,
+    routes::{
+        auth::issue_login_or_mfa_response_with_notice, oauth::UNVERIFIED_IDENTITIES_PURGED_NOTICE,
+    },
     AppState,
 };
 
@@ -208,10 +210,15 @@ async fn verify_email_inner(
     }
     .ok_or_else(|| ApiError::not_found("Associated user account not found."))?;
 
-    state.store.mark_user_email_verified(user.id).await?;
-    state.cache.invalidate_user_cache(user.id, true).await;
-
     let client_ip = client_ip_from_headers(headers);
+    let identities_purged = crate::routes::oauth::purge_unverified_identities_and_verify_email(
+        state,
+        &user,
+        &client_ip,
+        "verify_email",
+    )
+    .await?;
+
     let _ = state
         .store
         .record_audit(NewAuditEvent {
@@ -238,16 +245,18 @@ async fn verify_email_inner(
     )
     .await;
 
-    Ok((
-        StatusCode::OK,
-        Json(json!({
-            "status": "SUCCESS",
-            "email_verified": true,
-            "user_id": user.id.to_string(),
-            "email": user.email,
-        })),
-    )
-        .into_response())
+    let mut payload = json!({
+        "status": "SUCCESS",
+        "email_verified": true,
+        "user_id": user.id.to_string(),
+        "email": user.email,
+    });
+    if identities_purged {
+        payload["identities_purged"] = json!(true);
+        payload["notice"] = json!(UNVERIFIED_IDENTITIES_PURGED_NOTICE);
+    }
+
+    Ok((StatusCode::OK, Json(payload)).into_response())
 }
 
 async fn request_magic_link(
@@ -395,7 +404,7 @@ async fn verify_magic_link_inner(
         ));
     };
 
-    let user = resolve_or_provision_passwordless_user(
+    let (user, identities_purged) = resolve_or_provision_passwordless_user(
         state,
         rec.user_id,
         &rec.email,
@@ -404,7 +413,14 @@ async fn verify_magic_link_inner(
     )
     .await?;
 
-    issue_login_or_mfa_response(state, &user, headers, "magic_link").await
+    issue_login_or_mfa_response_with_notice(
+        state,
+        &user,
+        headers,
+        "magic_link",
+        identities_purged.then_some(UNVERIFIED_IDENTITIES_PURGED_NOTICE),
+    )
+    .await
 }
 
 async fn verify_email_otp(
@@ -445,7 +461,7 @@ async fn verify_email_otp(
         .await?
     {
         OtpVerifyOutcome::Verified(rec) => {
-            let user = resolve_or_provision_passwordless_user(
+            let (user, identities_purged) = resolve_or_provision_passwordless_user(
                 &state,
                 rec.user_id,
                 &rec.email,
@@ -453,7 +469,14 @@ async fn verify_email_otp(
                 "email_otp",
             )
             .await?;
-            issue_login_or_mfa_response(&state, &user, &headers, "email_otp").await
+            issue_login_or_mfa_response_with_notice(
+                &state,
+                &user,
+                &headers,
+                "email_otp",
+                identities_purged.then_some(UNVERIFIED_IDENTITIES_PURGED_NOTICE),
+            )
+            .await
         }
         OtpVerifyOutcome::Invalid { remaining_attempts } => {
             state.metrics.record_auth_attempt("failed", "email_otp");
@@ -476,7 +499,7 @@ async fn resolve_or_provision_passwordless_user(
     email: &str,
     client_ip: &str,
     method: &str,
-) -> Result<UserRecord, ApiError> {
+) -> Result<(UserRecord, bool), ApiError> {
     let existing = if let Some(uid) = token_user_id {
         state.store.get_user_by_id(uid).await?
     } else {
@@ -488,11 +511,13 @@ async fn resolve_or_provision_passwordless_user(
             return Err(ApiError::unauthorized("Account is inactive."));
         }
         if !u.is_email_verified() {
-            state.store.mark_user_email_verified(u.id).await?;
-            state.cache.invalidate_user_cache(u.id, true).await;
-            return Ok(state.store.get_user_by_id(u.id).await?.unwrap_or(u));
+            let purged = crate::routes::oauth::purge_unverified_identities_and_verify_email(
+                state, &u, client_ip, method,
+            )
+            .await?;
+            return Ok((state.store.get_user_by_id(u.id).await?.unwrap_or(u), purged));
         }
-        return Ok(u);
+        return Ok((u, false));
     }
 
     if !state.config.magic_link_allow_signup {
@@ -586,5 +611,5 @@ async fn resolve_or_provision_passwordless_user(
     )
     .await;
 
-    Ok(refreshed)
+    Ok((refreshed, false))
 }

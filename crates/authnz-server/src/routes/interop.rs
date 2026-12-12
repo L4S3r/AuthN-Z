@@ -8,7 +8,7 @@
 //! - `GET/POST /admin/service-clients`, `GET/POST /admin/webhooks`, `GET /admin/keys`, `POST /admin/keys/rotate` (superadmin provisioning)
 //! - `GET /openapi.json` & `GET /docs` (OpenAPI schema & interactive Swagger UI)
 
-use authnz_store::{NewAuditEvent, ServiceClientRecord, WebhookEndpointRecord};
+use authnz_store::{NewAuditEvent, RevocationCheck, ServiceClientRecord, WebhookEndpointRecord};
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -26,12 +26,19 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::{
-    extractors::AuthPrincipal,
+    extractors::{is_token_invalidated_for_user, AuthPrincipal},
     http_error::{ApiError, ValidatedJson},
     AppState,
 };
 
 const EMBEDDED_OPENAPI_V1: &str = include_str!("../../../../contract/openapi-v1.json");
+const SWAGGER_UI_CSS: &str = include_str!("../../assets/swagger-ui/swagger-ui.css");
+const SWAGGER_UI_BUNDLE_JS: &str = include_str!("../../assets/swagger-ui/swagger-ui-bundle.js");
+const SWAGGER_UI_INIT_JS: &str = r##"window.addEventListener("load", function () {
+  window.ui = SwaggerUIBundle({ url: "/openapi.json", dom_id: "#swagger-ui" });
+});
+"##;
+const DOCS_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -59,6 +66,12 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/openapi.json", get(openapi_json))
         .route("/openapi.v1.json", get(openapi_v1_json))
         .route("/docs", get(swagger_docs))
+        .route("/docs/assets/swagger-ui.css", get(swagger_ui_css))
+        .route(
+            "/docs/assets/swagger-ui-bundle.js",
+            get(swagger_ui_bundle_js),
+        )
+        .route("/docs/assets/swagger-init.js", get(swagger_ui_init_js))
 }
 
 async fn jwks_endpoint(State(state): State<Arc<AppState>>) -> Response {
@@ -74,6 +87,7 @@ async fn jwks_endpoint(State(state): State<Arc<AppState>>) -> Response {
 
 async fn openid_configuration(State(state): State<Arc<AppState>>) -> Json<Value> {
     let issuer = state.config.public_issuer_url.trim_end_matches('/');
+    let role_hierarchy = state.policy_engine.read().await.role_hierarchy().clone();
     Json(json!({
         "issuer": issuer,
         "jwks_uri": format!("{issuer}/.well-known/jwks.json"),
@@ -85,6 +99,7 @@ async fn openid_configuration(State(state): State<Arc<AppState>>) -> Json<Value>
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+        "authnz_role_hierarchy": role_hierarchy,
     }))
 }
 
@@ -217,18 +232,55 @@ async fn token_introspect(
     let req = parse_introspect_body(&headers, &body)?;
     verify_introspect_caller(&state, &headers, &req).await?;
 
-    if state.cache.is_token_revoked(&req.token).await {
-        return Ok(Json(json!({ "active": false })));
+    match state.cache.check_token_revoked(&req.token).await {
+        RevocationCheck::Revoked => return Ok(Json(json!({ "active": false }))),
+        RevocationCheck::BackendError(_) => {
+            state.metrics.record_cache_error("introspect_revocation");
+            return Err(ApiError::custom(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "REVOCATION_UNAVAILABLE",
+                "Service Unavailable",
+                "Token revocation store is temporarily unavailable.",
+            ));
+        }
+        RevocationCheck::Active => {}
     }
-    let Ok(claims) = state.jwt.read().await.decode_and_verify(&req.token) else {
+    let Ok(claims) = state
+        .jwt
+        .read()
+        .await
+        .decode_and_verify_any_audience(&req.token)
+    else {
         return Ok(Json(json!({ "active": false })));
     };
-    if state.cache.is_token_revoked(&claims.jti).await {
-        return Ok(Json(json!({ "active": false })));
+    match state.cache.check_token_revoked(&claims.jti).await {
+        RevocationCheck::Revoked => return Ok(Json(json!({ "active": false }))),
+        RevocationCheck::BackendError(_) => {
+            state.metrics.record_cache_error("introspect_revocation");
+            return Err(ApiError::custom(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "REVOCATION_UNAVAILABLE",
+                "Service Unavailable",
+                "Token revocation store is temporarily unavailable.",
+            ));
+        }
+        RevocationCheck::Active => {}
     }
     if let Some(ref fid) = claims.family_id {
-        if state.cache.is_family_revoked(fid).await {
-            return Ok(Json(json!({ "active": false })));
+        match state.cache.check_family_revoked(fid).await {
+            RevocationCheck::Revoked => return Ok(Json(json!({ "active": false }))),
+            RevocationCheck::BackendError(_) => {
+                state
+                    .metrics
+                    .record_cache_error("introspect_family_revocation");
+                return Err(ApiError::custom(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "REVOCATION_UNAVAILABLE",
+                    "Service Unavailable",
+                    "Token revocation store is temporarily unavailable.",
+                ));
+            }
+            RevocationCheck::Active => {}
         }
     }
     if claims.extra.get("token_use").and_then(Value::as_str) == Some("m2m") {
@@ -242,6 +294,13 @@ async fn token_introspect(
                 return Ok(Json(json!({ "active": false })));
             }
         }
+    } else if let Ok(uid) = Uuid::parse_str(&claims.sub) {
+        let Some(user) = state.get_user_cached(uid).await? else {
+            return Ok(Json(json!({ "active": false })));
+        };
+        if !user.is_active || is_token_invalidated_for_user(&claims, &user) {
+            return Ok(Json(json!({ "active": false })));
+        }
     }
 
     let mut resp = json!({
@@ -254,7 +313,20 @@ async fn token_introspect(
         "family_id": claims.family_id,
         "roles": claims.extra.get("roles").cloned().unwrap_or_else(|| json!([])),
         "workspace_id": claims.extra.get("workspace_id").cloned().unwrap_or(Value::Null),
+        "workspace_role": claims.extra.get("workspace_role").cloned().unwrap_or(Value::Null),
     });
+    if let Some(iss) = claims.extra.get("iss") {
+        resp["iss"] = iss.clone();
+    }
+    if let Some(aud) = claims.extra.get("aud") {
+        resp["aud"] = aud.clone();
+    }
+    if let Some(email) = claims.extra.get("email") {
+        resp["email"] = email.clone();
+    }
+    if let Some(username) = claims.extra.get("username") {
+        resp["username"] = username.clone();
+    }
     if let Some(cid) = claims.extra.get("client_id") {
         resp["client_id"] = cid.clone();
     }
@@ -549,7 +621,12 @@ async fn forward_auth(
         return Ok(StatusCode::OK.into_response());
     };
 
-    // Enforce matched route policy (`role` / `permission`)
+    let explicit_req_perm = headers
+        .get("x-authz-required-permission")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty());
+
+    // Enforce matched route policy (`role` / `permission`), or default-deny when configured.
     if let Some(ref rule) = matched_rule {
         if let Some(ref required_role) = rule.role {
             if !state.has_global_role(&principal.user, required_role).await {
@@ -566,14 +643,14 @@ async fn forward_auth(
                 )));
             }
         }
+    } else if state.config.forward_auth_default_deny && explicit_req_perm.is_none() {
+        return Err(ApiError::forbidden(
+            "Access denied: no forward-auth route rule matched this request.",
+        ));
     }
 
     // Optional explicit permission header injected by reverse proxy rule
-    if let Some(req_perm) = headers
-        .get("x-authz-required-permission")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(req_perm) = explicit_req_perm {
         let engine = state.policy_engine.read().await;
         if !engine.has_permission(&principal.user.roles, req_perm) {
             return Err(ApiError::forbidden(format!(
@@ -601,6 +678,16 @@ async fn forward_auth(
     {
         if let Ok(v) = HeaderValue::from_str(ws) {
             h.insert(HeaderName::from_static("x-auth-workspace-id"), v);
+        }
+    }
+    if let Some(ws_role) = principal
+        .claims
+        .extra
+        .get("workspace_role")
+        .and_then(Value::as_str)
+    {
+        if let Ok(v) = HeaderValue::from_str(ws_role) {
+            h.insert(HeaderName::from_static("x-auth-workspace-role"), v);
         }
     }
     Ok(resp)
@@ -851,6 +938,13 @@ async fn create_webhook(
     if !state.has_global_role(&principal.user, "superadmin").await {
         return Err(ApiError::forbidden("Superadmin role required."));
     }
+    crate::ssrf::validate_outbound_url(
+        &req.url,
+        state.config.is_production(),
+        state.config.allow_private_outbound_urls,
+    )
+    .await
+    .map_err(|e| ApiError::bad_request(format!("Invalid webhook URL: {e}")))?;
     let signing_secret = req.signing_secret.unwrap_or_else(|| {
         let mut raw = [0u8; 24];
         rand::rngs::OsRng.fill_bytes(&mut raw);
@@ -961,14 +1055,18 @@ async fn openapi_v1_json() -> Response {
     (StatusCode::OK, Json(parsed)).into_response()
 }
 
-async fn swagger_docs() -> Html<&'static str> {
-    Html(
+async fn swagger_docs(State(state): State<Arc<AppState>>) -> Response {
+    if !state.config.docs_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut resp = Html(
         r##"<!doctype html>
 <html>
   <head>
     <meta charset="utf-8" />
     <title>Auth N&amp;Z — API Documentation</title>
-    <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
+    <!-- Self-hosted SwaggerUIBundle (swagger-ui-dist@5.36.0, zero external CDN) -->
+    <link rel="stylesheet" href="/docs/assets/swagger-ui.css" />
     <style>
       .authnz-bar {
         display: flex; align-items: center; justify-content: space-between;
@@ -989,13 +1087,79 @@ async fn swagger_docs() -> Html<&'static str> {
       </div>
     </div>
     <div id="swagger-ui"></div>
-    <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
-    <script>
-      window.onload = () => {
-        window.ui = SwaggerUIBundle({ url: "/openapi.json", dom_id: "#swagger-ui" });
-      };
-    </script>
+    <script src="/docs/assets/swagger-ui-bundle.js"></script>
+    <script src="/docs/assets/swagger-init.js"></script>
   </body>
 </html>"##,
     )
+    .into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(DOCS_CSP),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
+async fn swagger_ui_css(State(state): State<Arc<AppState>>) -> Response {
+    if !state.config.docs_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
+        ],
+        SWAGGER_UI_CSS,
+    )
+        .into_response()
+}
+
+async fn swagger_ui_bundle_js(State(state): State<Arc<AppState>>) -> Response {
+    if !state.config.docs_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
+        ],
+        SWAGGER_UI_BUNDLE_JS,
+    )
+        .into_response()
+}
+
+async fn swagger_ui_init_js(State(state): State<Arc<AppState>>) -> Response {
+    if !state.config.docs_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CACHE_CONTROL, "public, max-age=86400, immutable"),
+        ],
+        SWAGGER_UI_INIT_JS,
+    )
+        .into_response()
 }

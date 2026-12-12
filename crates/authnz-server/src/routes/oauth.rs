@@ -1,5 +1,7 @@
 use authnz_core::{crypto_box::decrypt_secret, token::verify_oidc_id_token};
-use authnz_store::{CreateUserInput, NewAuditEvent, SsoProviderRecord, UpdateUserInput};
+use authnz_store::{
+    CreateUserInput, NewAuditEvent, SsoProviderRecord, UpdateUserInput, UserRecord,
+};
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -16,9 +18,10 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 use crate::{
-    cookies::append_auth_cookies,
+    cookies::{append_auth_cookies, append_trusted_device_cookie},
     extractors::client_ip_from_headers,
     http_error::{ApiError, ValidatedJson},
+    routes::auth::{evaluate_login_or_mfa, LoginOutcome},
     AppState,
 };
 
@@ -88,19 +91,39 @@ fn pct(s: &str) -> String {
     utf8_percent_encode(s, RFC3986_QUERY_ENCODE_SET).to_string()
 }
 
+fn parse_canonical_origin(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        return None;
+    }
+    Some(origin)
+}
+
 pub(crate) fn resolve_target_origin(state: &AppState, candidate: Option<&str>) -> String {
+    let fallback = parse_canonical_origin(&state.config.frontend_url)
+        .unwrap_or_else(|| state.config.frontend_url.trim_end_matches('/').to_string());
     if let Some(raw) = candidate.map(str::trim).filter(|s| !s.is_empty()) {
-        let lower = raw.trim_end_matches('/').to_lowercase();
-        if state
-            .config
-            .allowed_frontend_origins
-            .iter()
-            .any(|o| lower.starts_with(o))
-        {
-            return raw.trim_end_matches('/').to_string();
+        if let Some(cand_origin) = parse_canonical_origin(raw) {
+            let allowed = cand_origin == fallback
+                || state
+                    .config
+                    .allowed_frontend_origins
+                    .iter()
+                    .filter_map(|o| parse_canonical_origin(o))
+                    .any(|allowed_origin| allowed_origin == cand_origin);
+            if allowed {
+                return cand_origin;
+            }
         }
     }
-    state.config.frontend_url.trim_end_matches('/').to_string()
+    fallback
 }
 
 pub(crate) async fn all_configured_oauth_providers(state: &AppState) -> Vec<String> {
@@ -150,8 +173,14 @@ async fn resolve_oidc_endpoints(
                 .unwrap_or("")
                 .trim_end_matches('/');
             let disc_url = format!("{iss}/.well-known/openid-configuration");
+            crate::ssrf::validate_outbound_url_syntax(
+                &disc_url,
+                state.config.is_production(),
+                state.config.allow_private_outbound_urls,
+            )
+            .map_err(|e| ApiError::bad_request(format!("OIDC discovery URL blocked: {e}")))?;
             let fetched: Value = state
-                .http_client
+                .outbound_http_client
                 .get(&disc_url)
                 .send()
                 .await
@@ -192,6 +221,35 @@ async fn resolve_oidc_endpoints(
         }
     }
 
+    let token_endpoint = token_ep.ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "OIDC provider '{}' is missing token_endpoint.",
+            provider.slug
+        ))
+    })?;
+    crate::ssrf::validate_outbound_url_syntax(
+        &token_endpoint,
+        state.config.is_production(),
+        state.config.allow_private_outbound_urls,
+    )
+    .map_err(|e| ApiError::bad_request(format!("OIDC token_endpoint blocked: {e}")))?;
+    if let Some(ref ui) = userinfo_ep {
+        crate::ssrf::validate_outbound_url_syntax(
+            ui,
+            state.config.is_production(),
+            state.config.allow_private_outbound_urls,
+        )
+        .map_err(|e| ApiError::bad_request(format!("OIDC userinfo_endpoint blocked: {e}")))?;
+    }
+    if let Some(ref jwks) = jwks_uri {
+        crate::ssrf::validate_outbound_url_syntax(
+            jwks,
+            state.config.is_production(),
+            state.config.allow_private_outbound_urls,
+        )
+        .map_err(|e| ApiError::bad_request(format!("OIDC jwks_uri blocked: {e}")))?;
+    }
+
     Ok(ResolvedOidcEndpoints {
         authorization_endpoint: auth_ep.ok_or_else(|| {
             ApiError::bad_request(format!(
@@ -199,12 +257,7 @@ async fn resolve_oidc_endpoints(
                 provider.slug
             ))
         })?,
-        token_endpoint: token_ep.ok_or_else(|| {
-            ApiError::bad_request(format!(
-                "OIDC provider '{}' is missing token_endpoint.",
-                provider.slug
-            ))
-        })?,
+        token_endpoint,
         userinfo_endpoint: userinfo_ep,
         jwks_uri,
         issuer,
@@ -431,6 +484,7 @@ pub(crate) async fn exchange_provider_code(
                 "provider": "google",
                 "provider_user_id": ui.get("sub").and_then(Value::as_str),
                 "email": ui.get("email").and_then(Value::as_str),
+                "email_verified": ui.get("email_verified").and_then(Value::as_bool).unwrap_or(false),
                 "name": ui.get("name").and_then(Value::as_str),
                 "picture": ui.get("picture").and_then(Value::as_str),
             }))
@@ -478,32 +532,42 @@ pub(crate) async fn exchange_provider_code(
                 .json()
                 .await
                 .map_err(|e| ApiError::bad_request(format!("GitHub userinfo JSON error: {e}")))?;
-            let mut email = ui.get("email").and_then(Value::as_str).map(String::from);
-            if email.is_none() {
-                if let Ok(resp) = client
-                    .get("https://api.github.com/user/emails")
-                    .bearer_auth(at)
-                    .header(header::USER_AGENT, "AuthNZ-Gateway/2.0")
-                    .header(header::ACCEPT, "application/json")
-                    .send()
-                    .await
-                {
-                    if let Ok(list) = resp.json::<Vec<Value>>().await {
-                        for item in list {
-                            if item.get("primary").and_then(Value::as_bool) == Some(true)
-                                && item.get("verified").and_then(Value::as_bool) == Some(true)
-                            {
-                                email = item.get("email").and_then(Value::as_str).map(String::from);
-                                break;
-                            }
+            // Always query `/user/emails` to determine verified primary email; never treat the
+            // public profile `email` field alone as verified for account auto-linking.
+            let mut verified_primary_email: Option<String> = None;
+            if let Ok(resp) = client
+                .get("https://api.github.com/user/emails")
+                .bearer_auth(at)
+                .header(header::USER_AGENT, "AuthNZ-Gateway/2.0")
+                .header(header::ACCEPT, "application/json")
+                .send()
+                .await
+            {
+                if let Ok(list) = resp.json::<Vec<Value>>().await {
+                    for item in list {
+                        if item.get("primary").and_then(Value::as_bool) == Some(true)
+                            && item.get("verified").and_then(Value::as_bool) == Some(true)
+                        {
+                            verified_primary_email =
+                                item.get("email").and_then(Value::as_str).map(String::from);
+                            break;
                         }
                     }
                 }
             }
+            let (email, email_verified) = if let Some(verified) = verified_primary_email {
+                (Some(verified), true)
+            } else {
+                (
+                    ui.get("email").and_then(Value::as_str).map(String::from),
+                    false,
+                )
+            };
             Ok(json!({
                 "provider": "github",
                 "provider_user_id": ui.get("id").map(|v| v.to_string()),
                 "email": email,
+                "email_verified": email_verified,
                 "name": ui.get("name").or_else(|| ui.get("login")).and_then(Value::as_str),
                 "picture": ui.get("avatar_url").and_then(Value::as_str),
             }))
@@ -561,14 +625,36 @@ pub(crate) async fn exchange_provider_code(
                 .map_err(|e| {
                     ApiError::bad_request(format!("Microsoft userinfo JSON error: {e}"))
                 })?;
-            let email = ui
-                .get("mail")
-                .or_else(|| ui.get("userPrincipalName"))
-                .and_then(Value::as_str);
+            // Mitigate Microsoft "nOAuth": never treat Graph `mail`/`userPrincipalName` as verified.
+            // Only mark `email_verified = true` when the back-channel TLS-authenticated `id_token`
+            // explicitly asserts `xms_edov` (email domain owner verified) for the same email.
+            let id_token_claims = tok_json
+                .get("id_token")
+                .and_then(Value::as_str)
+                .and_then(decode_jwt_payload_claims);
+            let id_email = id_token_claims
+                .as_ref()
+                .and_then(|c| c.get("email").and_then(Value::as_str));
+            let xms_edov = id_token_claims
+                .as_ref()
+                .and_then(|c| c.get("xms_edov"))
+                .is_some_and(|v| {
+                    v.as_bool() == Some(true)
+                        || v.as_i64() == Some(1)
+                        || v.as_str() == Some("1")
+                        || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"))
+                });
+            let email = id_email.or_else(|| {
+                ui.get("mail")
+                    .or_else(|| ui.get("userPrincipalName"))
+                    .and_then(Value::as_str)
+            });
+            let email_verified = xms_edov && id_email.is_some();
             Ok(json!({
                 "provider": "microsoft",
                 "provider_user_id": ui.get("id").and_then(Value::as_str),
                 "email": email,
+                "email_verified": email_verified,
                 "name": ui.get("displayName").and_then(Value::as_str),
                 "picture": Value::Null,
             }))
@@ -627,7 +713,7 @@ async fn exchange_generic_oidc_code(
     }
 
     let tok_res = state
-        .http_client
+        .outbound_http_client
         .post(&eps.token_endpoint)
         .form(&form)
         .send()
@@ -659,8 +745,14 @@ async fn exchange_generic_oidc_code(
         let jwks_val: Value = if let Some(cached) = state.cache.get_json(&jwks_cache_key).await {
             cached
         } else {
+            crate::ssrf::validate_outbound_url_syntax(
+                jwks_url,
+                state.config.is_production(),
+                state.config.allow_private_outbound_urls,
+            )
+            .map_err(|e| ApiError::bad_request(format!("OIDC jwks_uri blocked: {e}")))?;
             let fetched: Value = state
-                .http_client
+                .outbound_http_client
                 .get(jwks_url)
                 .send()
                 .await
@@ -693,11 +785,25 @@ async fn exchange_generic_oidc_code(
         tok_json.get("access_token").and_then(Value::as_str),
         eps.userinfo_endpoint.as_deref(),
     ) {
-        if let Ok(resp) = state.http_client.get(ui_url).bearer_auth(at).send().await {
-            if resp.status().is_success() {
-                if let Ok(Value::Object(ui_map)) = resp.json::<Value>().await {
-                    for (k, v) in ui_map {
-                        merged_claims.entry(k).or_insert(v);
+        if crate::ssrf::validate_outbound_url_syntax(
+            ui_url,
+            state.config.is_production(),
+            state.config.allow_private_outbound_urls,
+        )
+        .is_ok()
+        {
+            if let Ok(resp) = state
+                .outbound_http_client
+                .get(ui_url)
+                .bearer_auth(at)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(Value::Object(ui_map)) = resp.json::<Value>().await {
+                        for (k, v) in ui_map {
+                            merged_claims.entry(k).or_insert(v);
+                        }
                     }
                 }
             }
@@ -728,6 +834,11 @@ async fn exchange_generic_oidc_code(
         ApiError::bad_request("OIDC provider response did not include a 'sub' claim.")
     })?;
     let email = claim_str("email", &["email", "preferred_username", "upn"]);
+    let email_verified = match claims_val.get("email_verified") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    };
     let name = claim_str("name", &["name", "given_name", "preferred_username"]);
     let picture = claim_str("picture", &["picture", "avatar_url"]);
 
@@ -735,16 +846,23 @@ async fn exchange_generic_oidc_code(
         "provider": rec.slug,
         "provider_user_id": sub,
         "email": email,
+        "email_verified": email_verified,
         "name": name,
         "picture": picture,
     }))
 }
 
-pub(crate) async fn provision_and_issue(
+fn decode_jwt_payload_claims(jwt: &str) -> Option<Value> {
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) async fn provision_sso_user(
     state: &Arc<AppState>,
     profile: Value,
     client_ip: &str,
-) -> Result<(String, String, Value, bool), ApiError> {
+) -> Result<(UserRecord, bool), ApiError> {
     let email = profile
         .get("email")
         .and_then(Value::as_str)
@@ -753,6 +871,10 @@ pub(crate) async fn provision_and_issue(
         .ok_or_else(|| {
             ApiError::bad_request("OAuth identity provider did not provide an email address.")
         })?;
+    let email_verified = profile
+        .get("email_verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let provider = profile
         .get("provider")
         .and_then(Value::as_str)
@@ -779,11 +901,11 @@ pub(crate) async fn provision_and_issue(
         None
     };
 
-    // 2. Fallback to email matching (respecting OAUTH_AUTO_LINK_BY_EMAIL)
+    // 2. Fallback to email matching ONLY when explicitly enabled AND the provider verified the email.
     let matched_existing = if let Some(u) = linked_user {
         Some(u)
     } else if let Some(by_email) = state.get_user_by_identifier_cached(&email).await? {
-        if !state.config.oauth_auto_link_by_email {
+        if !state.config.oauth_auto_link_by_email || !email_verified {
             return Err(ApiError::custom(
                 StatusCode::CONFLICT,
                 "EMAIL_ALREADY_EXISTS",
@@ -797,6 +919,9 @@ pub(crate) async fn provision_and_issue(
     };
 
     let (user, is_new) = if let Some(existing) = matched_existing {
+        if !existing.is_active {
+            return Err(ApiError::unauthorized("Account is inactive."));
+        }
         let mut meta = existing.metadata.as_object().cloned().unwrap_or_default();
         let mut providers_map = meta
             .get("oauth_providers")
@@ -833,7 +958,9 @@ pub(crate) async fn provision_and_issue(
                 )
                 .await;
         }
-        let _ = state.store.mark_user_email_verified(existing.id).await;
+        if email_verified {
+            let _ = state.store.mark_user_email_verified(existing.id).await;
+        }
         state.cache.invalidate_user_cache(existing.id, true).await;
         let refreshed = state
             .get_user_cached(existing.id)
@@ -841,6 +968,15 @@ pub(crate) async fn provision_and_issue(
             .unwrap_or(existing);
         (refreshed, false)
     } else {
+        if !email_verified && !state.config.oauth_allow_unverified_signup {
+            return Err(ApiError::custom(
+                StatusCode::FORBIDDEN,
+                "EMAIL_NOT_VERIFIED",
+                "Email Not Verified",
+                "Provider did not verify the email address for this account.",
+            ));
+        }
+
         let mut rand_pw = [0u8; 32];
         OsRng.fill_bytes(&mut rand_pw);
         let hashed_pw = state
@@ -933,7 +1069,9 @@ pub(crate) async fn provision_and_issue(
                 )
                 .await;
         }
-        let _ = state.store.mark_user_email_verified(created.id).await;
+        if email_verified {
+            let _ = state.store.mark_user_email_verified(created.id).await;
+        }
         state.cache.invalidate_user_cache(created.id, true).await;
         let created = state
             .store
@@ -971,40 +1109,206 @@ pub(crate) async fn provision_and_issue(
         (created, true)
     };
 
-    let uid_str = user.id.to_string();
-    let mut claims = Map::new();
-    claims.insert("roles".into(), json!(user.roles));
-    let (at, rt) = {
-        let jwt = state.jwt.read().await;
-        (
-            jwt.create_access_token(
-                &uid_str,
-                Some(claims.clone()),
-                state.config.access_token_expire_minutes * 60,
-            )?,
-            jwt.create_refresh_token(
-                &uid_str,
-                Some(claims),
-                state.config.refresh_token_expire_days * 86400,
-                None,
-            )?,
-        )
-    };
-    let sid = state
-        .cache
-        .create_session(&uid_str, json!({"roles": user.roles}), 3600)
-        .await;
+    Ok((user, is_new))
+}
 
-    let payload = json!({
-        "status": "SUCCESS",
-        "is_new_user": is_new,
-        "user_id": uid_str,
-        "access_token": at,
-        "refresh_token": rt,
-        "session_id": sid,
-        "user": user.to_public_json(),
-    });
-    Ok((at, rt, payload, is_new))
+/// User-facing notice returned whenever pre-verification external sign-in providers are
+/// removed on first proof of mailbox ownership (F4 Option A).
+pub(crate) const UNVERIFIED_IDENTITIES_PURGED_NOTICE: &str =
+    "Linked sign-in providers were removed for security; please re-link them under Account Identities.";
+
+/// Defense-in-depth against OAuth pre-account hijacking (N1):
+/// Whenever a previously unverified account proves mailbox ownership for the first time
+/// (password reset, email verification, magic-link login, or email-OTP login), purge any
+/// pre-existing unverified `user_identities` rows and legacy `metadata.oauth_providers`,
+/// revoke pre-existing sessions/tokens if any links were purged, and mark the email verified.
+/// Returns `true` iff any linked external identities or legacy `oauth_providers` were removed.
+pub(crate) async fn purge_unverified_identities_and_verify_email(
+    state: &Arc<AppState>,
+    user: &UserRecord,
+    client_ip: &str,
+    trigger: &str,
+) -> Result<bool, ApiError> {
+    let mut purged = 0usize;
+    let mut had_legacy_oauth = false;
+    if !user.is_email_verified() {
+        let identities = state.store.list_user_identities(user.id).await?;
+        for ident in identities {
+            if state
+                .store
+                .delete_user_identity(user.id, &ident.id.to_string())
+                .await?
+                .is_some()
+            {
+                purged += 1;
+            }
+        }
+
+        if let Some(mut meta) = user.metadata.as_object().cloned() {
+            if meta.remove("oauth_providers").is_some() {
+                had_legacy_oauth = true;
+                state
+                    .store
+                    .update_user(
+                        user.id,
+                        UpdateUserInput {
+                            metadata: Some(Value::Object(meta)),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+            }
+        }
+
+        if purged > 0 || had_legacy_oauth {
+            let _ = state.store.revoke_all_user_tokens(user.id).await;
+            state
+                .cache
+                .delete_all_user_sessions(&user.id.to_string())
+                .await;
+            let _ = state.store.revoke_all_trusted_devices(user.id).await;
+            let _ = state
+                .store
+                .record_audit(NewAuditEvent {
+                    workspace_id: None,
+                    event_type: "UNVERIFIED_IDENTITIES_PURGED".into(),
+                    severity: "WARNING".into(),
+                    subject_id: Some(user.id.to_string()),
+                    action: Some("purge_unverified_identities".into()),
+                    resource: Some("user_identities".into()),
+                    reason: Some(format!("first_mailbox_proof:{trigger}")),
+                    ip_address: Some(client_ip.to_string()),
+                    user_agent: None,
+                    metadata: json!({
+                        "trigger": trigger,
+                        "purged_identities": purged,
+                        "cleared_legacy_oauth_providers": had_legacy_oauth,
+                    }),
+                })
+                .await;
+        }
+    }
+
+    state.store.mark_user_email_verified(user.id).await?;
+    state.cache.invalidate_user_cache(user.id, true).await;
+    Ok(purged > 0 || had_legacy_oauth)
+}
+
+pub(crate) fn build_sso_json_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    outcome: LoginOutcome,
+    is_new: bool,
+) -> Response {
+    match outcome {
+        LoginOutcome::MfaRequired {
+            challenge_id,
+            user_id,
+        } => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "MFA_REQUIRED",
+                "is_new_user": is_new,
+                "challenge_id": challenge_id,
+                "user_id": user_id,
+                "message": "Two-factor authentication code required.",
+            })),
+        )
+            .into_response(),
+        LoginOutcome::Authenticated {
+            access_token,
+            refresh_token,
+            mfa_skipped,
+            raw_trusted_device,
+            mut body,
+        } => {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("is_new_user".into(), json!(is_new));
+            }
+            let mut resp = (StatusCode::OK, Json(body)).into_response();
+            append_auth_cookies(
+                resp.headers_mut(),
+                &state.config,
+                headers,
+                &access_token,
+                Some(&refresh_token),
+            );
+            if mfa_skipped {
+                if let Some(raw_dev) = raw_trusted_device {
+                    append_trusted_device_cookie(
+                        resp.headers_mut(),
+                        &state.config,
+                        headers,
+                        &raw_dev,
+                    );
+                }
+            }
+            resp
+        }
+    }
+}
+
+pub(crate) fn build_sso_redirect_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    target_app: &str,
+    provider_label: &str,
+    outcome: LoginOutcome,
+    is_new: bool,
+) -> Response {
+    let base = target_app.trim_end_matches('/');
+    match outcome {
+        LoginOutcome::MfaRequired {
+            challenge_id,
+            user_id,
+        } => {
+            let redirect_target = format!(
+                "{base}/auth/callback?provider={}&mfa_required=true&challenge_id={}&user_id={}",
+                pct(provider_label),
+                pct(&challenge_id),
+                pct(&user_id),
+            );
+            let mut resp = StatusCode::FOUND.into_response();
+            if let Ok(loc) = HeaderValue::from_str(&redirect_target) {
+                resp.headers_mut().insert(header::LOCATION, loc);
+            }
+            resp
+        }
+        LoginOutcome::Authenticated {
+            access_token,
+            refresh_token,
+            mfa_skipped,
+            raw_trusted_device,
+            ..
+        } => {
+            let redirect_target = format!(
+                "{base}/auth/callback?provider={}&is_new_user={is_new}",
+                pct(provider_label),
+            );
+            let mut resp = StatusCode::FOUND.into_response();
+            if let Ok(loc) = HeaderValue::from_str(&redirect_target) {
+                resp.headers_mut().insert(header::LOCATION, loc);
+            }
+            append_auth_cookies(
+                resp.headers_mut(),
+                &state.config,
+                headers,
+                &access_token,
+                Some(&refresh_token),
+            );
+            if mfa_skipped {
+                if let Some(raw_dev) = raw_trusted_device {
+                    append_trusted_device_cookie(
+                        resp.headers_mut(),
+                        &state.config,
+                        headers,
+                        &raw_dev,
+                    );
+                }
+            }
+            resp
+        }
+    }
 }
 
 async fn oauth_callback(
@@ -1067,28 +1371,35 @@ async fn oauth_callback(
         return Ok(resp);
     }
 
-    let (at, rt, _, is_new) = provision_and_issue(&state, profile, &client_ip).await?;
-
-    let redirect_target = format!(
-        "{}/auth/callback?provider={}&is_new_user={}",
-        target_app.trim_end_matches('/'),
-        prov,
-        is_new
-    );
-    let mut resp = StatusCode::FOUND.into_response();
-    if let Ok(loc) = HeaderValue::from_str(&redirect_target) {
-        resp.headers_mut().insert(header::LOCATION, loc);
-    }
-    append_auth_cookies(resp.headers_mut(), &state.config, &headers, &at, Some(&rt));
-    Ok(resp)
+    let (user, is_new) = provision_sso_user(&state, profile, &client_ip).await?;
+    let outcome = evaluate_login_or_mfa(&state, &user, &headers, &format!("oauth:{prov}")).await?;
+    Ok(build_sso_redirect_response(
+        &state, &headers, target_app, &prov, outcome, is_new,
+    ))
 }
 
+/// SPA / Mobile public-client OAuth 2.0 PKCE code exchange (`POST /auth/oauth/{provider}/exchange`).
+///
+/// Unlike `/auth/oauth/{provider}/callback` (which enforces server-side `oauth_state` + OIDC `nonce`),
+/// this endpoint is intended for SPAs and native/mobile clients that initiate the authorization request
+/// directly with the provider using PKCE (RFC 7636). To prevent authorization code injection/interception
+/// when bypassing server-side state, a valid PKCE `code_verifier` (>= 43 chars) is mandatory.
 async fn oauth_exchange(
     State(state): State<Arc<AppState>>,
     Path(provider): Path<String>,
     headers: HeaderMap,
     ValidatedJson(req): ValidatedJson<ExchangeRequest>,
 ) -> Result<Response, ApiError> {
+    let verifier = req
+        .code_verifier
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| v.len() >= 43)
+        .ok_or_else(|| {
+            ApiError::bad_request(
+                "PKCE code_verifier (>= 43 characters per RFC 7636) is required for /exchange.",
+            )
+        })?;
     let prov = provider.trim().to_lowercase();
     let redirect_uri = req.redirect_uri.unwrap_or_else(|| {
         format!(
@@ -1101,14 +1412,12 @@ async fn oauth_exchange(
         &prov,
         &req.code,
         &redirect_uri,
-        req.code_verifier.as_deref(),
+        Some(verifier),
         None,
     )
     .await?;
     let client_ip = client_ip_from_headers(&headers);
-    let (at, rt, payload, _) = provision_and_issue(&state, profile, &client_ip).await?;
-
-    let mut resp = (StatusCode::OK, Json(payload)).into_response();
-    append_auth_cookies(resp.headers_mut(), &state.config, &headers, &at, Some(&rt));
-    Ok(resp)
+    let (user, is_new) = provision_sso_user(&state, profile, &client_ip).await?;
+    let outcome = evaluate_login_or_mfa(&state, &user, &headers, &format!("oauth:{prov}")).await?;
+    Ok(build_sso_json_response(&state, &headers, outcome, is_new))
 }

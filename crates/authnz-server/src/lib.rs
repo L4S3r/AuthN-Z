@@ -11,6 +11,7 @@ pub mod middleware;
 pub mod openapi;
 pub mod rego;
 pub mod routes;
+pub mod ssrf;
 pub mod webhooks;
 
 use authnz_core::{
@@ -35,7 +36,10 @@ use crate::{
     config::{AppConfig, StoreBackendConfig},
     email::EmailDispatcher,
     metrics::MetricsCollector,
-    middleware::{build_cors_layer, metrics_middleware, request_id_middleware},
+    middleware::{
+        build_cors_layer, client_ip_middleware, csrf_middleware, metrics_middleware,
+        request_id_middleware,
+    },
     rego::{build_rego_input, EmbeddedRegoEngine, RegoStatus},
 };
 
@@ -99,11 +103,17 @@ pub struct AppState {
     pub opa_breaker: OpaCircuitBreaker,
     pub metrics: Arc<MetricsCollector>,
     pub http_client: reqwest::Client,
+    pub outbound_http_client: reqwest::Client,
     pub email: EmailDispatcher,
 }
 
 impl AppState {
     pub async fn from_config(config: AppConfig) -> Result<Arc<Self>> {
+        config.validate_security().map_err(AuthNZError::Crypto)?;
+        if let Some(warning) = config.non_prod_postgres_warning() {
+            tracing::warn!("{warning}");
+        }
+
         let store: Arc<dyn IdentityStore> = match config.store_backend {
             StoreBackendConfig::Postgres => {
                 let pg = PostgresStore::connect(&config.database_url, config.db_pool_size).await?;
@@ -131,8 +141,7 @@ impl AppState {
         let jwt = init_jwt_service(&config, store.as_ref(), true).await?;
 
         let engine = match std::fs::read_to_string(&config.policy_file_path) {
-            Ok(raw) => DeclarativePolicyEngine::from_json_str(&raw)
-                .unwrap_or_else(|_| DeclarativePolicyEngine::built_in_defaults()),
+            Ok(raw) => DeclarativePolicyEngine::from_json_str(&raw)?,
             Err(_) => DeclarativePolicyEngine::built_in_defaults(),
         };
 
@@ -170,7 +179,11 @@ impl AppState {
         };
 
         let route_policies = match std::fs::read_to_string(&config.route_policy_file_path) {
-            Ok(raw) => RoutePolicySet::parse(&raw),
+            Ok(raw) => {
+                let parsed = RoutePolicySet::parse(&raw);
+                parsed.validate_roles(engine.role_hierarchy())?;
+                parsed
+            }
             Err(_) => RoutePolicySet::default(),
         };
 
@@ -178,6 +191,12 @@ impl AppState {
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|e| AuthNZError::Crypto(format!("HTTP client init failed: {e}")))?;
+
+        let outbound_http_client = ssrf::build_outbound_http_client(
+            config.allow_private_outbound_urls,
+            std::time::Duration::from_secs(10),
+        )
+        .map_err(AuthNZError::Crypto)?;
 
         let email = EmailDispatcher::from_config(&config);
 
@@ -195,20 +214,21 @@ impl AppState {
             opa_breaker: OpaCircuitBreaker::default(),
             metrics: Arc::new(MetricsCollector::new()),
             http_client,
+            outbound_http_client,
             email,
         }))
     }
 
     pub async fn hash_password_blocking(&self, plain: String) -> Result<String> {
         let hasher = self.hasher.clone();
-        tokio::task::spawn_blocking(move || hasher.hash(&plain, None))
+        tokio::task::spawn_blocking(move || hasher.hash_owned(plain, None))
             .await
             .map_err(|e| AuthNZError::Crypto(format!("Hash task join error: {e}")))?
     }
 
     pub async fn verify_password_blocking(&self, plain: String, hashed: String) -> bool {
         let hasher = self.hasher.clone();
-        tokio::task::spawn_blocking(move || hasher.verify(&plain, &hashed))
+        tokio::task::spawn_blocking(move || hasher.verify_owned(plain, &hashed))
             .await
             .unwrap_or(false)
     }
@@ -543,9 +563,12 @@ async fn init_jwt_service(
     store: &dyn IdentityStore,
     allow_bootstrap: bool,
 ) -> Result<JwtService> {
+    let issuer = Some(config.effective_issuer());
+    let audience = Some(config.effective_token_audience());
     if !config.jwt_use_ed25519 {
         return Ok(JwtService::hs256(config.jwt_secret_key.clone())
-            .with_legacy_hs256_accept_until(config.jwt_legacy_hs256_accept_until));
+            .with_legacy_hs256_accept_until(config.jwt_legacy_hs256_accept_until)
+            .with_issuer_audience(issuer, audience));
     }
 
     let existing = store.list_signing_keys().await?;
@@ -577,8 +600,13 @@ async fn init_jwt_service(
     };
 
     let primary_kid = primary.kid.clone();
-    let mut svc = JwtService::ed25519(primary, Some(config.jwt_secret_key.clone()))
-        .with_legacy_hs256_accept_until(config.jwt_legacy_hs256_accept_until);
+    // Only enable legacy HS256 fallback in Ed25519 mode when an explicit cutoff window is configured.
+    let legacy_hs256_secret = config
+        .jwt_legacy_hs256_accept_until
+        .map(|_| config.jwt_secret_key.clone());
+    let mut svc = JwtService::ed25519(primary, legacy_hs256_secret)
+        .with_legacy_hs256_accept_until(config.jwt_legacy_hs256_accept_until)
+        .with_issuer_audience(issuer, audience);
 
     // Keep recently-retired signing keys published across the full configured grace window
     // (default covers both access and refresh token lifetimes so key rotations never log users out).
@@ -600,7 +628,11 @@ async fn init_jwt_service(
 
 /// Construct the complete Axum router (embeddable inside any Rust Axum application or run standalone).
 pub fn build_router(state: Arc<AppState>) -> Router {
-    let cors = build_cors_layer(state.config.cors_allowed_origins.clone());
+    let cors = build_cors_layer(
+        state.config.cors_allowed_origins.clone(),
+        state.config.cors_origin_regex.as_deref(),
+    )
+    .expect("CORS_ORIGIN_REGEX already validated during AppState::from_config");
 
     Router::new()
         .merge(routes::health::router())
@@ -618,9 +650,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(routes::policy::router())
         .merge(routes::interop::router())
         .merge(routes::admin_ui::router())
-        .layer(axum_mw::from_fn_with_state(
+        .route_layer(axum_mw::from_fn_with_state(
             state.clone(),
             metrics_middleware,
+        ))
+        .layer(axum_mw::from_fn(csrf_middleware))
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            client_ip_middleware,
         ))
         .layer(axum_mw::from_fn(request_id_middleware))
         .layer(cors)
@@ -643,6 +680,11 @@ mod tests {
         cfg.key_encryption_key = "test_hot_reload_key_encryption_secret_32b".to_string();
         cfg.signing_key_grace_seconds = grace_seconds;
         cfg.signing_keys_refresh_interval_seconds = 0;
+        cfg.allow_private_outbound_urls = true;
+        // Keep Argon2id default while using lightweight cost parameters in unit tests
+        cfg.password_hasher.argon2_memory_cost_kib = 4096;
+        cfg.password_hasher.argon2_time_cost = 1;
+        cfg.password_hasher.argon2_parallelism = 1;
         cfg
     }
 
@@ -1698,6 +1740,7 @@ mod tests {
                         extra.insert("aud".into(), json!("acme-client-id"));
                         extra.insert("nonce".into(), json!(nonce));
                         extra.insert("email".into(), json!("ceo@acme.example"));
+                        extra.insert("email_verified".into(), json!(true));
                         extra.insert("name".into(), json!("Acme CEO"));
                         let id_token = svc
                             .create_access_token("okta-sub-999", Some(extra), 300)
@@ -2241,5 +2284,3016 @@ allow if {
             .await
             .unwrap();
         assert_eq!(ui_off.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn wave1_workspace_invite_escalation_and_takeover_blocked() {
+        let outbox_path = std::env::temp_dir().join(format!(
+            "authnz_wave1_invite_outbox_{}.jsonl",
+            Uuid::new_v4().simple()
+        ));
+        let mut cfg = test_ed25519_config(3600);
+        cfg.environment = "testing".to_string();
+        cfg.test_email_outbox_path = Some(outbox_path.to_string_lossy().to_string());
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        // Register attacker and victim
+        let attacker_pw = "AttackerPass!2026";
+        let victim_pw = "VictimSecret!2026";
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/register"))
+                .json(&json!({
+                    "username": "attacker_w1",
+                    "email": "attacker_w1@example.com",
+                    "password": attacker_pw
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            201
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/register"))
+                .json(&json!({
+                    "username": "victim_w1",
+                    "email": "victim_w1@example.com",
+                    "password": victim_pw
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            201
+        );
+
+        let attacker_login: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "attacker_w1@example.com", "password": attacker_pw}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let attacker_tok = attacker_login["access_token"].as_str().unwrap().to_string();
+
+        let victim_login: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "victim_w1@example.com", "password": victim_pw}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let victim_tok = victim_login["access_token"].as_str().unwrap().to_string();
+        let victim_id = Uuid::parse_str(victim_login["user_id"].as_str().unwrap()).unwrap();
+
+        // Attacker creates workspace (becomes workspace admin)
+        let ws_resp: Value = client
+            .post(format!("{base}/workspaces"))
+            .bearer_auth(&attacker_tok)
+            .json(&json!({"name": "Attacker WS"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ws_id = ws_resp["workspace"]["id"].as_str().unwrap().to_string();
+
+        // 1. Invite with invalid global role "superadmin" -> 422 rejected
+        let bad_invite = client
+            .post(format!("{base}/workspaces/{ws_id}/invite"))
+            .bearer_auth(&attacker_tok)
+            .json(&json!({"email": "attacker_w1@example.com", "role": "superadmin"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_invite.status(), 422);
+
+        // 2. Invite existing victim as workspace "admin" -> must NOT leak invite_url to inviter
+        let victim_invite: Value = client
+            .post(format!("{base}/workspaces/{ws_id}/invite"))
+            .bearer_auth(&attacker_tok)
+            .json(&json!({"email": "victim_w1@example.com", "role": "admin"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(victim_invite.get("invite_url").is_none());
+        assert!(victim_invite["member"].get("invite_token").is_none());
+
+        // Read captured token from test outbox
+        let outbox_raw = std::fs::read_to_string(&outbox_path).unwrap();
+        let victim_invite_tok = outbox_raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|e| e["purpose"] == "workspace_invite" && e["to"] == "victim_w1@example.com")
+            .and_then(|e| e["token"].as_str().map(String::from))
+            .expect("captured victim invite token");
+
+        // 3. Unauthenticated accept for existing user -> 401; victim password untouched
+        let unauth_accept = client
+            .post(format!("{base}/workspaces/invite/accept"))
+            .json(&json!({
+                "token": victim_invite_tok,
+                "password": "HijackedPassword!999"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_accept.status(), 401);
+
+        // 4. Attacker authenticated as wrong email -> 403
+        let wrong_user_accept = client
+            .post(format!("{base}/workspaces/invite/accept"))
+            .bearer_auth(&attacker_tok)
+            .json(&json!({
+                "token": victim_invite_tok,
+                "password": "HijackedPassword!999"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_user_accept.status(), 403);
+
+        // 5. Deactivated victim cannot be reactivated via invite
+        state
+            .store
+            .update_user(
+                victim_id,
+                authnz_store::UpdateUserInput {
+                    is_active: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state.cache.invalidate_user_cache(victim_id, true).await;
+        let inactive_accept = client
+            .post(format!("{base}/workspaces/invite/accept"))
+            .bearer_auth(&victim_tok)
+            .json(&json!({"token": victim_invite_tok}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(inactive_accept.status(), 401);
+
+        // Re-enable victim and accept legitimately as victim (no password overwrite, no global role escalation)
+        state
+            .store
+            .update_user(
+                victim_id,
+                authnz_store::UpdateUserInput {
+                    is_active: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state.cache.invalidate_user_cache(victim_id, true).await;
+        let ok_accept: Value = client
+            .post(format!("{base}/workspaces/invite/accept"))
+            .bearer_auth(&victim_tok)
+            .json(&json!({
+                "token": victim_invite_tok,
+                "password": "IgnoredPassword!999"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok_accept["status"], "SUCCESS");
+        let victim_after = state
+            .store
+            .get_user_by_id(victim_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(victim_after.roles, vec!["viewer".to_string()]);
+        // Original password still works, ignored password rejected
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/login"))
+                .json(&json!({"identifier": "victim_w1@example.com", "password": victim_pw}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/login"))
+                .json(&json!({"identifier": "victim_w1@example.com", "password": "IgnoredPassword!999"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // 6. New user invited as workspace "admin" receives global roles=["viewer"], NOT ["admin"] (E1)
+        let _fresh_invite: Value = client
+            .post(format!("{base}/workspaces/{ws_id}/invite"))
+            .bearer_auth(&attacker_tok)
+            .json(&json!({"email": "fresh_w1@example.com", "role": "admin"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let outbox_raw2 = std::fs::read_to_string(&outbox_path).unwrap();
+        let fresh_invite_tok = outbox_raw2
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|e| e["purpose"] == "workspace_invite" && e["to"] == "fresh_w1@example.com")
+            .and_then(|e| e["token"].as_str().map(String::from))
+            .expect("captured fresh invite token");
+
+        let fresh_accept: Value = client
+            .post(format!("{base}/workspaces/invite/accept"))
+            .json(&json!({
+                "token": fresh_invite_tok,
+                "password": "FreshUserPass!2026"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(fresh_accept["status"], "SUCCESS");
+        let fresh_at = fresh_accept["access_token"].as_str().unwrap();
+        let fresh_claims = state.jwt.read().await.decode_and_verify(fresh_at).unwrap();
+        assert_eq!(fresh_claims.extra["roles"], json!(["viewer"]));
+        assert_eq!(fresh_claims.extra["workspace_id"], json!(ws_id));
+        assert_eq!(fresh_claims.extra["workspace_role"], json!("admin"));
+
+        let _ = std::fs::remove_file(&outbox_path);
+    }
+
+    #[tokio::test]
+    async fn wave1_switch_workspace_decouples_roles_and_refresh_preserves_verified_membership() {
+        let cfg = test_ed25519_config(3600);
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/register"))
+                .json(&json!({
+                    "username": "ws_owner_w1",
+                    "email": "ws_owner_w1@example.com",
+                    "password": "OwnerPassword!2026"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            201
+        );
+        let login: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({
+                "identifier": "ws_owner_w1@example.com",
+                "password": "OwnerPassword!2026"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tok = login["access_token"].as_str().unwrap().to_string();
+
+        let ws_resp: Value = client
+            .post(format!("{base}/workspaces"))
+            .bearer_auth(&tok)
+            .json(&json!({"name": "Isolated Tenant"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ws_id = ws_resp["workspace"]["id"].as_str().unwrap().to_string();
+
+        let sw: Value = client
+            .post(format!("{base}/auth/workspaces/switch"))
+            .bearer_auth(&tok)
+            .json(&json!({"workspace_id": ws_id}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sw_at = sw["access_token"].as_str().unwrap();
+        let sw_rt = sw["refresh_token"].as_str().unwrap();
+        let sw_claims = state.jwt.read().await.decode_and_verify(sw_at).unwrap();
+
+        // Global roles stay ["viewer"]; workspace admin stays strictly in workspace_role
+        assert_eq!(sw_claims.extra["roles"], json!(["viewer"]));
+        assert_eq!(sw_claims.extra["workspace_id"], json!(ws_id));
+        assert_eq!(sw_claims.extra["workspace_role"], json!("admin"));
+
+        // Global admin endpoint MUST reject workspace-switched user
+        let admin_probe = client
+            .get(format!("{base}/admin/policies"))
+            .bearer_auth(sw_at)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_probe.status(), 403);
+
+        // Refresh preserves re-verified workspace_id + workspace_role without escalating global roles
+        let refreshed: Value = client
+            .post(format!("{base}/auth/refresh"))
+            .json(&json!({"refresh_token": sw_rt}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ref_at = refreshed["access_token"].as_str().unwrap();
+        let ref_claims = state.jwt.read().await.decode_and_verify(ref_at).unwrap();
+        assert_eq!(ref_claims.extra["roles"], json!(["viewer"]));
+        assert_eq!(ref_claims.extra["workspace_id"], json!(ws_id));
+        assert_eq!(ref_claims.extra["workspace_role"], json!("admin"));
+    }
+
+    #[tokio::test]
+    async fn wave1_forward_auth_default_deny_and_oidc_role_hierarchy() {
+        let mut cfg = test_ed25519_config(3600);
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+        cfg.route_policy_file_path = repo_root
+            .join("policies")
+            .join("routes.yaml")
+            .to_string_lossy()
+            .to_string();
+        cfg.forward_auth_default_deny = true;
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+        let admin_tok = seed_superadmin_and_token(&state).await;
+
+        // OIDC discovery publishes authoritative role hierarchy
+        let disc: Value = client
+            .get(format!("{base}/.well-known/openid-configuration"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(disc["authnz_role_hierarchy"]["superadmin"], json!(5));
+        assert_eq!(disc["authnz_role_hierarchy"]["viewer"], json!(1));
+
+        // Unmatched route returns 403 when forward_auth_default_deny = true
+        let unmatched = client
+            .get(format!("{base}/authz/forward"))
+            .bearer_auth(&admin_tok)
+            .header("X-Forwarded-Method", "GET")
+            .header("X-Forwarded-Uri", "/api/unmatched/internal")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unmatched.status(), 403);
+
+        // Matched public route still returns 200
+        let pub_route = client
+            .get(format!("{base}/authz/forward"))
+            .header("X-Forwarded-Method", "GET")
+            .header("X-Forwarded-Uri", "/public/logo.svg")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub_route.status(), 200);
+
+        // Matched admin route returns 200 for superadmin
+        let matched_admin = client
+            .get(format!("{base}/authz/forward"))
+            .bearer_auth(&admin_tok)
+            .header("X-Forwarded-Method", "GET")
+            .header("X-Forwarded-Uri", "/api/admin/settings")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(matched_admin.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn wave2_oauth_auto_link_email_verified_mfa_and_inactive_guards() {
+        let mut cfg = test_ed25519_config(3600);
+        cfg.oauth_auto_link_by_email = false;
+        let (state, _base) = spawn_test_server(cfg).await;
+
+        // Seed existing active password user
+        let hp = state
+            .hash_password_blocking("LocalUserPass!2026".into())
+            .await
+            .unwrap();
+        let existing = state
+            .store
+            .create_user(authnz_store::CreateUserInput {
+                username: "sso_target".into(),
+                email: "sso_target@example.com".into(),
+                hashed_password: hp,
+                is_active: true,
+                roles: vec!["viewer".into()],
+                metadata: json!({}),
+            })
+            .await
+            .unwrap();
+
+        // 1. Default OAUTH_AUTO_LINK_BY_EMAIL=false blocks email auto-linking even with verified email
+        let res_off = routes::oauth::provision_sso_user(
+            &state,
+            json!({
+                "provider": "google",
+                "provider_user_id": "g-sub-1",
+                "email": "sso_target@example.com",
+                "email_verified": true,
+            }),
+            "127.0.0.1",
+        )
+        .await;
+        assert!(res_off.is_err());
+
+        // 2. Default OAUTH_ALLOW_UNVERIFIED_SIGNUP=false rejects unverified new-user SSO signup (N1)
+        let res_unv_new = routes::oauth::provision_sso_user(
+            &state,
+            json!({
+                "provider": "microsoft",
+                "provider_user_id": "ms-sub-unv",
+                "email": "ms_unverified@example.com",
+                "email_verified": false,
+            }),
+            "127.0.0.1",
+        )
+        .await;
+        assert!(res_unv_new.is_err());
+        assert!(state
+            .store
+            .get_user_by_identifier("ms_unverified@example.com")
+            .await
+            .unwrap()
+            .is_none());
+
+        // When explicitly opted in (oauth_allow_unverified_signup=true), new unverified SSO user
+        // is created but MUST NOT be marked email_verified (E2).
+        let mut cfg_unv_allow = test_ed25519_config(3600);
+        cfg_unv_allow.oauth_allow_unverified_signup = true;
+        let (state_unv, _) = spawn_test_server(cfg_unv_allow).await;
+        let (unverified_new, is_new) = routes::oauth::provision_sso_user(
+            &state_unv,
+            json!({
+                "provider": "microsoft",
+                "provider_user_id": "ms-sub-unv",
+                "email": "ms_unverified@example.com",
+                "email_verified": false,
+            }),
+            "127.0.0.1",
+        )
+        .await
+        .unwrap();
+        assert!(is_new);
+        assert!(!unverified_new.is_email_verified());
+
+        // 3. Even with oauth_auto_link_by_email=true, unverified email CANNOT auto-link
+        let mut cfg_on = test_ed25519_config(3600);
+        cfg_on.oauth_auto_link_by_email = true;
+        let (state_on, _base_on) = spawn_test_server(cfg_on).await;
+        let hp2 = state_on
+            .hash_password_blocking("LocalUserPass!2026".into())
+            .await
+            .unwrap();
+        let target2 = state_on
+            .store
+            .create_user(authnz_store::CreateUserInput {
+                username: "sso_target2".into(),
+                email: "sso_target2@example.com".into(),
+                hashed_password: hp2,
+                is_active: true,
+                roles: vec!["viewer".into()],
+                metadata: json!({}),
+            })
+            .await
+            .unwrap();
+        let res_unverified = routes::oauth::provision_sso_user(
+            &state_on,
+            json!({
+                "provider": "microsoft",
+                "provider_user_id": "ms-evil-sub",
+                "email": "sso_target2@example.com",
+                "email_verified": false,
+            }),
+            "127.0.0.1",
+        )
+        .await;
+        assert!(res_unverified.is_err());
+
+        // 4. Deactivated user is rejected by SSO before mutating identities or minting tokens
+        state_on
+            .store
+            .update_user(
+                target2.id,
+                authnz_store::UpdateUserInput {
+                    is_active: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state_on.cache.invalidate_user_cache(target2.id, true).await;
+        let res_inactive = routes::oauth::provision_sso_user(
+            &state_on,
+            json!({
+                "provider": "google",
+                "provider_user_id": "g-inactive",
+                "email": "sso_target2@example.com",
+                "email_verified": true,
+            }),
+            "127.0.0.1",
+        )
+        .await;
+        assert!(res_inactive.is_err());
+
+        // 5. Existing active user with MFA enabled routes through MFA challenge (JSON & redirect)
+        let secret = state.mfa.generate_secret();
+        state
+            .store
+            .update_user(
+                existing.id,
+                authnz_store::UpdateUserInput {
+                    metadata: Some(json!({"mfa_enabled": true, "mfa_secret": secret})),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state.cache.invalidate_user_cache(existing.id, true).await;
+        let mfa_user = state
+            .store
+            .get_user_by_id(existing.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let headers = axum::http::HeaderMap::new();
+        let outcome =
+            routes::auth::evaluate_login_or_mfa(&state, &mfa_user, &headers, "oauth:google")
+                .await
+                .unwrap();
+        assert!(matches!(
+            outcome,
+            routes::auth::LoginOutcome::MfaRequired { .. }
+        ));
+        let redirect_resp = routes::oauth::build_sso_redirect_response(
+            &state,
+            &headers,
+            "http://localhost:3000",
+            "google",
+            outcome,
+            false,
+        );
+        assert_eq!(redirect_resp.status(), axum::http::StatusCode::FOUND);
+        let loc = redirect_resp
+            .headers()
+            .get(axum::http::header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(loc.contains("mfa_required=true&challenge_id="));
+        assert!(redirect_resp
+            .headers()
+            .get(axum::http::header::SET_COOKIE)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn wave2_password_reset_logout_all_and_single_logout_revoke_tokens() {
+        let outbox_path = std::env::temp_dir().join(format!(
+            "authnz_wave2_reset_outbox_{}.jsonl",
+            Uuid::new_v4().simple()
+        ));
+        let mut cfg = test_ed25519_config(3600);
+        cfg.environment = "testing".to_string();
+        cfg.test_email_outbox_path = Some(outbox_path.to_string_lossy().to_string());
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+        let admin_tok = seed_superadmin_and_token(&state).await;
+
+        let pw1 = "InitialStrong!2026";
+        let pw2 = "RotatedStrong!2026";
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/register"))
+                .json(&json!({
+                    "username": "rev_user",
+                    "email": "rev_user@example.com",
+                    "password": pw1
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            201
+        );
+
+        // Login Device A and Device B
+        let login_a: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "rev_user@example.com", "password": pw1}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let login_b: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "rev_user@example.com", "password": pw1}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let uid = login_a["user_id"].as_str().unwrap().to_string();
+        let at_a = login_a["access_token"].as_str().unwrap().to_string();
+        let rt_a = login_a["refresh_token"].as_str().unwrap().to_string();
+        let at_b = login_b["access_token"].as_str().unwrap().to_string();
+        let rt_b = login_b["refresh_token"].as_str().unwrap().to_string();
+
+        // Access & refresh tokens share family_id (E3)
+        let at_a_claims = state.jwt.read().await.decode_and_verify(&at_a).unwrap();
+        let rt_a_claims = state.jwt.read().await.decode_and_verify(&rt_a).unwrap();
+        assert!(at_a_claims.family_id.is_some());
+        assert_eq!(at_a_claims.family_id, rt_a_claims.family_id);
+
+        // 1. Single-device logout on Device A revokes BOTH at_a and rt_a without killing Device B
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/logout"))
+                .bearer_auth(&at_a)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/auth/me"))
+                .bearer_auth(&at_a)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/refresh"))
+                .json(&json!({"refresh_token": rt_a}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/auth/me"))
+                .bearer_auth(&at_b)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // 2. logout_all_devices revokes Device B access & refresh tokens immediately
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/logout"))
+                .bearer_auth(&at_b)
+                .json(&json!({"logout_all_devices": true}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/refresh"))
+                .json(&json!({"refresh_token": rt_b}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let intro_b: Value = client
+            .post(format!("{base}/oauth/introspect"))
+            .json(&json!({"token": at_b}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(intro_b["active"], json!(false));
+
+        // 3. Password reset revokes existing access & refresh tokens within the same second
+        let login_c: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "rev_user@example.com", "password": pw1}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let at_c = login_c["access_token"].as_str().unwrap().to_string();
+        let rt_c = login_c["refresh_token"].as_str().unwrap().to_string();
+
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/forgot-password"))
+                .json(&json!({"email": "rev_user@example.com"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let outbox_raw = std::fs::read_to_string(&outbox_path).unwrap();
+        let reset_tok = outbox_raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|e| e["purpose"] == "password_reset" && e["to"] == "rev_user@example.com")
+            .and_then(|e| e["token"].as_str().map(String::from))
+            .expect("captured password reset token");
+
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/reset-password"))
+                .json(&json!({"token": reset_tok, "new_password": pw2}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/auth/me"))
+                .bearer_auth(&at_c)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/refresh"))
+                .json(&json!({"refresh_token": rt_c}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // Fresh login after password reset works immediately, then role change revokes it too
+        let login_d: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "rev_user@example.com", "password": pw2}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let at_d = login_d["access_token"].as_str().unwrap().to_string();
+        let rt_d = login_d["refresh_token"].as_str().unwrap().to_string();
+        assert_eq!(
+            client
+                .get(format!("{base}/auth/me"))
+                .bearer_auth(&at_d)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .patch(format!("{base}/admin/users/{uid}"))
+                .bearer_auth(&admin_tok)
+                .json(&json!({"roles": ["editor"]}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/refresh"))
+                .json(&json!({"refresh_token": rt_d}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        let _ = std::fs::remove_file(&outbox_path);
+    }
+
+    #[tokio::test]
+    async fn wave2_concurrent_refresh_rotation_allows_strictly_one_winner() {
+        let cfg = test_ed25519_config(3600);
+        let (_state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/register"))
+                .json(&json!({
+                    "username": "race_user",
+                    "email": "race_user@example.com",
+                    "password": "RacePassword!2026"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            201
+        );
+        let login: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "race_user@example.com", "password": "RacePassword!2026"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rt = login["refresh_token"].as_str().unwrap().to_string();
+
+        // Fire 8 concurrent refresh requests with the exact same refresh token
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = barrier.clone();
+            let c = client.clone();
+            let url = format!("{base}/auth/refresh");
+            let tok = rt.clone();
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let resp = c
+                    .post(url)
+                    .json(&json!({"refresh_token": tok}))
+                    .send()
+                    .await
+                    .unwrap();
+                let status = resp.status().as_u16();
+                let body: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                (status, body)
+            }));
+        }
+
+        let mut winners = Vec::new();
+        let mut losers = 0usize;
+        for h in handles {
+            let (status, body) = h.await.unwrap();
+            if status == 200 {
+                winners.push(body);
+            } else {
+                assert_eq!(status, 401);
+                losers += 1;
+            }
+        }
+        assert_eq!(winners.len(), 1, "exactly one concurrent refresh may win");
+        assert_eq!(losers, 7);
+
+        // Reuse detection from the 7 losers MUST have cascade-revoked the entire family (including winner's tokens!)
+        let winner_at = winners[0]["access_token"].as_str().unwrap();
+        let winner_rt = winners[0]["refresh_token"].as_str().unwrap();
+        assert_eq!(
+            client
+                .get(format!("{base}/auth/me"))
+                .bearer_auth(winner_at)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/refresh"))
+                .json(&json!({"refresh_token": winner_rt}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+
+    #[tokio::test]
+    async fn wave2_mfa_atomic_attempts_totp_replay_backup_double_spend_and_disable_reauth() {
+        let cfg = test_ed25519_config(3600);
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        let pw = "MfaStrongPass!2026";
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/register"))
+                .json(&json!({
+                    "username": "mfa_hardened",
+                    "email": "mfa_hardened@example.com",
+                    "password": pw
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            201
+        );
+        let login: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "mfa_hardened@example.com", "password": pw}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tok = login["access_token"].as_str().unwrap().to_string();
+        let uid_str = login["user_id"].as_str().unwrap().to_string();
+        let uid = Uuid::parse_str(&uid_str).unwrap();
+
+        let setup: Value = client
+            .post(format!("{base}/auth/mfa/setup"))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let secret = setup["secret"].as_str().unwrap().to_string();
+        let backup_codes: Vec<String> = setup["backup_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        let now_ts = Utc::now().timestamp() as u64;
+        let totp_now = state.mfa.totp_at(&secret, now_ts).unwrap();
+
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/mfa/verify-setup"))
+                .bearer_auth(&tok)
+                .json(&json!({"code": totp_now}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // 1. disable_mfa without password/code -> 401 rejected (E4)
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/mfa/disable"))
+                .bearer_auth(&tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/mfa/disable"))
+                .bearer_auth(&tok)
+                .json(&json!({"password": "WrongPassword!999"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // 2. Atomic attempt cap: 6 wrong guesses invalidate the challenge (even under concurrency)
+        let ch1_body: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "mfa_hardened@example.com", "password": pw}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ch1 = ch1_body["challenge_id"].as_str().unwrap().to_string();
+        let b1 = Arc::new(tokio::sync::Barrier::new(6));
+        let mut wrong_handles = Vec::new();
+        for _ in 0..6 {
+            let b = b1.clone();
+            let c = client.clone();
+            let url = format!("{base}/auth/mfa/complete");
+            let u = uid_str.clone();
+            let ch = ch1.clone();
+            wrong_handles.push(tokio::spawn(async move {
+                b.wait().await;
+                c.post(url)
+                    .json(&json!({"user_id": u, "challenge_id": ch, "code": "000000"}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            }));
+        }
+        for h in wrong_handles {
+            assert_eq!(h.await.unwrap(), 401);
+        }
+        // Challenge ch1 must be gone now even with a valid TOTP code
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/mfa/complete"))
+                .json(&json!({"user_id": uid_str, "challenge_id": ch1, "code": totp_now}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // 3. TOTP replay protection: same TOTP step works ONCE, then rejected on a second challenge
+        // Clear rate-limit buckets cleanly by creating a fresh user for replay + backup double-spend checks
+        let pw_b = "MfaReplayPass!2026";
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/register"))
+                .json(&json!({
+                    "username": "mfa_replay_u",
+                    "email": "mfa_replay_u@example.com",
+                    "password": pw_b
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            201
+        );
+        let lb: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "mfa_replay_u@example.com", "password": pw_b}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tok_b = lb["access_token"].as_str().unwrap().to_string();
+        let uid_b_str = lb["user_id"].as_str().unwrap().to_string();
+        let uid_b = Uuid::parse_str(&uid_b_str).unwrap();
+        let setup_b: Value = client
+            .post(format!("{base}/auth/mfa/setup"))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let secret_b = setup_b["secret"].as_str().unwrap().to_string();
+        let backups_b: Vec<String> = setup_b["backup_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        let code_b = state
+            .mfa
+            .totp_at(&secret_b, Utc::now().timestamp() as u64)
+            .unwrap();
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/mfa/verify-setup"))
+                .bearer_auth(&tok_b)
+                .json(&json!({"code": code_b}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        let ch_r1: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "mfa_replay_u@example.com", "password": pw_b}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ch_r2: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "mfa_replay_u@example.com", "password": pw_b}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/mfa/complete"))
+                .json(&json!({
+                    "user_id": uid_b_str,
+                    "challenge_id": ch_r1["challenge_id"].as_str().unwrap(),
+                    "code": code_b
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        // Replaying the exact same TOTP code on challenge 2 MUST fail
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/mfa/complete"))
+                .json(&json!({
+                    "user_id": uid_b_str,
+                    "challenge_id": ch_r2["challenge_id"].as_str().unwrap(),
+                    "code": code_b
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // 4. Concurrent backup-code double spend: strictly 1 winner
+        let ch_b1: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "mfa_replay_u@example.com", "password": pw_b}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ch_b2: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "mfa_replay_u@example.com", "password": pw_b}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let bc_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut bc_handles = Vec::new();
+        for ch_id in [
+            ch_b1["challenge_id"].as_str().unwrap().to_string(),
+            ch_b2["challenge_id"].as_str().unwrap().to_string(),
+        ] {
+            let b = bc_barrier.clone();
+            let c = client.clone();
+            let url = format!("{base}/auth/mfa/complete");
+            let u = uid_b_str.clone();
+            let bc = backups_b[0].clone();
+            bc_handles.push(tokio::spawn(async move {
+                b.wait().await;
+                c.post(url)
+                    .json(&json!({"user_id": u, "challenge_id": ch_id, "code": bc}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+                    .as_u16()
+            }));
+        }
+        let mut bc_ok = 0usize;
+        for h in bc_handles {
+            if h.await.unwrap() == 200 {
+                bc_ok += 1;
+            }
+        }
+        assert_eq!(bc_ok, 1, "backup code cannot be double-spent concurrently");
+
+        // 5. Deactivated user rejected on complete_mfa (E4)
+        let ch_inact: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "mfa_replay_u@example.com", "password": pw_b}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        state
+            .store
+            .update_user(
+                uid_b,
+                authnz_store::UpdateUserInput {
+                    is_active: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state.cache.invalidate_user_cache(uid_b, true).await;
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/mfa/complete"))
+                .json(&json!({
+                    "user_id": uid_b_str,
+                    "challenge_id": ch_inact["challenge_id"].as_str().unwrap(),
+                    "code": backups_b[1]
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // 6. disable_mfa succeeds with valid password (and clears backup codes)
+        let _ = (uid, backup_codes);
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/mfa/disable"))
+                .bearer_auth(&tok)
+                .json(&json!({"password": pw}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn wave2_startup_secret_guards_and_ed25519_rejects_hs256_by_default() {
+        let mut prod_cfg = test_ed25519_config(3600);
+        prod_cfg.environment = "production".to_string();
+        prod_cfg.store_backend = StoreBackendConfig::Postgres;
+        prod_cfg.allow_ephemeral_dev_secrets = false;
+        prod_cfg.key_encryption_key_configured = false;
+        prod_cfg.jwt_secret_key_configured = false;
+        assert!(prod_cfg.validate_security().is_err());
+
+        // Short KEK rejected
+        prod_cfg.key_encryption_key_configured = true;
+        prod_cfg.key_encryption_key = "too_short".to_string();
+        assert!(prod_cfg.validate_security().is_err());
+
+        // Known placeholder KEK rejected
+        prod_cfg.key_encryption_key =
+            "replace_with_a_32_byte_encryption_key_for_signing_keys".to_string();
+        assert!(prod_cfg.validate_security().is_err());
+
+        // Shared KEK == JWT secret rejected
+        let strong = "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8";
+        prod_cfg.key_encryption_key = strong.to_string();
+        prod_cfg.jwt_secret_key_configured = true;
+        prod_cfg.jwt_secret_key = strong.to_string();
+        assert!(prod_cfg.validate_security().is_err());
+
+        // Distinct strong keys pass
+        prod_cfg.jwt_secret_key = "z9y8x7w6v5u4t3s2r1q0p9o8n7m6l5k4j3i2".to_string();
+        assert!(prod_cfg.validate_security().is_ok());
+
+        // Ed25519 mode with no JWT_LEGACY_HS256_ACCEPT_UNTIL rejects HS256 tokens
+        let mut ed_cfg = test_ed25519_config(3600);
+        ed_cfg.jwt_legacy_hs256_accept_until = None;
+        let hs_secret = ed_cfg.jwt_secret_key.clone();
+        let (state, _base) = spawn_test_server(ed_cfg).await;
+        let hs_only = JwtService::hs256(hs_secret);
+        let forged_hs = hs_only
+            .create_access_token(&Uuid::new_v4().to_string(), None, 300)
+            .unwrap();
+        assert!(state
+            .jwt
+            .read()
+            .await
+            .decode_and_verify(&forged_hs)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn wave3_trusted_proxy_ip_resolution_and_spoof_rejection() {
+        let mut cfg = test_ed25519_config(3600);
+        cfg.trusted_proxy_headers = false;
+        cfg.trusted_proxy_hops = 1;
+        let peer: std::net::IpAddr = "198.51.100.42".parse().unwrap();
+
+        let mut hdrs = axum::http::HeaderMap::new();
+        hdrs.insert("x-forwarded-for", "1.2.3.4, 203.0.113.9".parse().unwrap());
+        hdrs.insert("x-real-ip", "9.9.9.9".parse().unwrap());
+        hdrs.insert("x-authnz-internal-client-ip", "8.8.8.8".parse().unwrap());
+
+        // Untrusted proxy mode ignores all forwarded headers and returns peer socket IP
+        assert_eq!(
+            extractors::resolve_client_ip(&cfg, Some(peer), &hdrs),
+            "198.51.100.42"
+        );
+
+        // Trusted proxy with hops=1 selects right-most untrusted hop (203.0.113.9)
+        cfg.trusted_proxy_headers = true;
+        cfg.trusted_proxy_hops = 1;
+        assert_eq!(
+            extractors::resolve_client_ip(&cfg, Some(peer), &hdrs),
+            "203.0.113.9"
+        );
+
+        // Trusted proxy with hops=2 skips CDN/LB hop (10.0.0.5) and returns true client (203.0.113.9)
+        let mut hdrs2 = axum::http::HeaderMap::new();
+        hdrs2.insert(
+            "x-forwarded-for",
+            "1.2.3.4, 203.0.113.9, 10.0.0.5".parse().unwrap(),
+        );
+        cfg.trusted_proxy_hops = 2;
+        assert_eq!(
+            extractors::resolve_client_ip(&cfg, Some(peer), &hdrs2),
+            "203.0.113.9"
+        );
+
+        // End-to-end: rotating spoofed XFF & internal IP header cannot bypass forgot-password IP rate limit (5/60s)
+        let mut rl_cfg = test_ed25519_config(3600);
+        rl_cfg.trusted_proxy_headers = false;
+        let (_state, base) = spawn_test_server(rl_cfg).await;
+        let client = reqwest::Client::new();
+
+        for i in 0..5 {
+            let resp = client
+                .post(format!("{base}/auth/forgot-password"))
+                .header("X-Forwarded-For", format!("192.0.2.{}", 10 + i))
+                .header(
+                    "X-Authnz-Internal-Client-Ip",
+                    format!("198.51.100.{}", 10 + i),
+                )
+                .json(&json!({"email": format!("rl{i}@example.com")}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+        }
+        let blocked = client
+            .post(format!("{base}/auth/forgot-password"))
+            .header("X-Forwarded-For", "192.0.2.99")
+            .header("X-Authnz-Internal-Client-Ip", "198.51.100.99")
+            .json(&json!({"email": "rl6@example.com"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), 429);
+    }
+
+    #[tokio::test]
+    async fn wave3_oauth_target_origin_exact_url_validation() {
+        let mut cfg = test_ed25519_config(3600);
+        cfg.frontend_url = "https://app.example.com".to_string();
+        cfg.allowed_frontend_origins = vec!["https://console.example.org".to_string()];
+        let (state, _base) = spawn_test_server(cfg).await;
+
+        // Exact allowlisted origin (including default port normalization & path stripping) succeeds
+        assert_eq!(
+            routes::oauth::resolve_target_origin(
+                &state,
+                Some("https://console.example.org:443/callback?x=1")
+            ),
+            "https://console.example.org"
+        );
+        // Subdomain prefix bypass MUST fall back to default frontend_url
+        assert_eq!(
+            routes::oauth::resolve_target_origin(&state, Some("https://app.example.com.evil.net")),
+            "https://app.example.com"
+        );
+        // Userinfo bypass MUST fall back
+        assert_eq!(
+            routes::oauth::resolve_target_origin(&state, Some("https://app.example.com@evil.net")),
+            "https://app.example.com"
+        );
+        // Non-matching port MUST fall back
+        assert_eq!(
+            routes::oauth::resolve_target_origin(&state, Some("https://app.example.com:8443")),
+            "https://app.example.com"
+        );
+        // Non-HTTP(S) scheme MUST fall back
+        assert_eq!(
+            routes::oauth::resolve_target_origin(&state, Some("javascript:alert(1)")),
+            "https://app.example.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave3_double_submit_csrf_enforced_for_cookies_and_skipped_for_bearer() {
+        let cfg = test_ed25519_config(3600);
+        let (_state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/register"))
+                .json(&json!({
+                    "username": "csrf_user",
+                    "email": "csrf_user@example.com",
+                    "password": "CsrfStrong!2026"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            201
+        );
+
+        let login_resp = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({
+                "identifier": "csrf_user@example.com",
+                "password": "CsrfStrong!2026"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), 200);
+
+        let mut access_cookie = String::new();
+        let mut refresh_cookie = String::new();
+        let mut csrf_cookie = String::new();
+        for hv in login_resp.headers().get_all(reqwest::header::SET_COOKIE) {
+            let s = hv.to_str().unwrap_or("");
+            if let Some(pair) = s.split(';').next() {
+                if let Some(v) = pair.strip_prefix("access_token=") {
+                    access_cookie = v.to_string();
+                } else if let Some(v) = pair.strip_prefix("refresh_token=") {
+                    refresh_cookie = v.to_string();
+                } else if let Some(v) = pair.strip_prefix("csrf_token=") {
+                    csrf_cookie = v.to_string();
+                }
+            }
+        }
+        assert!(!access_cookie.is_empty());
+        assert!(!refresh_cookie.is_empty());
+        assert!(!csrf_cookie.is_empty());
+
+        let login_body: Value = login_resp.json().await.unwrap();
+        let bearer_tok = login_body["access_token"].as_str().unwrap().to_string();
+
+        // 1. Cookie-authenticated mutating request WITHOUT X-CSRF-Token -> 403 CSRF_TOKEN_INVALID
+        let cookie_header = format!("access_token={access_cookie}; csrf_token={csrf_cookie}");
+        let missing_csrf = client
+            .post(format!("{base}/workspaces"))
+            .header(reqwest::header::COOKIE, &cookie_header)
+            .json(&json!({"name": "Should Fail Missing"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_csrf.status(), 403);
+        let missing_body: Value = missing_csrf.json().await.unwrap();
+        assert_eq!(missing_body["code"], json!("CSRF_TOKEN_INVALID"));
+
+        // 2. Cookie-authenticated mutating request with WRONG X-CSRF-Token -> 403
+        let wrong_csrf = client
+            .post(format!("{base}/workspaces"))
+            .header(reqwest::header::COOKIE, &cookie_header)
+            .header("X-CSRF-Token", "not-the-right-token")
+            .json(&json!({"name": "Should Fail Wrong"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_csrf.status(), 403);
+
+        // 3. Cookie-authenticated mutating request WITH matching X-CSRF-Token -> 201
+        let valid_csrf = client
+            .post(format!("{base}/workspaces"))
+            .header(reqwest::header::COOKIE, &cookie_header)
+            .header("X-CSRF-Token", &csrf_cookie)
+            .json(&json!({"name": "Cookie Csrf Workspace"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(valid_csrf.status(), 201);
+
+        // 4. Bearer-authenticated mutating request WITHOUT X-CSRF-Token -> 201 (exempt)
+        let bearer_ok = client
+            .post(format!("{base}/workspaces"))
+            .bearer_auth(&bearer_tok)
+            .json(&json!({"name": "Bearer Exempt Workspace"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bearer_ok.status(), 201);
+
+        // 5. Cookie-based /auth/refresh (empty JSON body) enforces X-CSRF-Token
+        let refresh_cookie_hdr =
+            format!("refresh_token={refresh_cookie}; csrf_token={csrf_cookie}");
+        let refresh_no_csrf = client
+            .post(format!("{base}/auth/refresh"))
+            .header(reqwest::header::COOKIE, &refresh_cookie_hdr)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refresh_no_csrf.status(), 403);
+
+        let refresh_with_csrf = client
+            .post(format!("{base}/auth/refresh"))
+            .header(reqwest::header::COOKIE, &refresh_cookie_hdr)
+            .header("X-CSRF-Token", &csrf_cookie)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refresh_with_csrf.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn wave3_cors_rejects_hardcoded_vercel_and_validates_config() {
+        let mut cfg = test_ed25519_config(3600);
+        cfg.cors_allowed_origins = vec!["https://trusted.example.com".to_string()];
+        cfg.cors_origin_regex = Some(r"^https://preview-[a-z0-9]+\.example\.com$".to_string());
+        let (_state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        // Previously hard-coded l4s3r-*.vercel.app origin MUST NOT be allowed
+        let attacker = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/health/live"))
+            .header("Origin", "https://l4s3r-attacker.vercel.app")
+            .header("Access-Control-Request-Method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert!(attacker
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none());
+
+        // Configured explicit origin IS allowed
+        let trusted = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/health/live"))
+            .header("Origin", "https://trusted.example.com")
+            .header("Access-Control-Request-Method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            trusted
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://trusted.example.com")
+        );
+
+        // Configured regex origin IS allowed
+        let preview = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/health/live"))
+            .header("Origin", "https://preview-pr42.example.com")
+            .header("Access-Control-Request-Method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            preview
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://preview-pr42.example.com")
+        );
+
+        // Invalid CORS_ORIGIN_REGEX fails startup validate_security()
+        let mut bad_cfg = test_ed25519_config(3600);
+        bad_cfg.cors_origin_regex = Some("[unclosed-regex".to_string());
+        assert!(bad_cfg.validate_security().is_err());
+    }
+
+    #[tokio::test]
+    async fn wave3_revocation_backend_error_fails_closed_and_records_metric() {
+        let mut cfg = test_ed25519_config(3600);
+        cfg.revocation_fail_closed = true;
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/register"))
+                .json(&json!({
+                    "username": "failclosed_u",
+                    "email": "failclosed_u@example.com",
+                    "password": "FailClosed!2026"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            201
+        );
+        let login: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({
+                "identifier": "failclosed_u@example.com",
+                "password": "FailClosed!2026"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let at = login["access_token"].as_str().unwrap().to_string();
+        let rt = login["refresh_token"].as_str().unwrap().to_string();
+
+        // Inject revocation backend fault (simulates Redis outage)
+        state.cache.set_revocation_backend_fault(true);
+
+        // /auth/me fails closed with 503 when revocation_fail_closed=true
+        let me_resp = client
+            .get(format!("{base}/auth/me"))
+            .bearer_auth(&at)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(me_resp.status(), 503);
+
+        // /auth/refresh ALWAYS fails closed with 503
+        let ref_resp = client
+            .post(format!("{base}/auth/refresh"))
+            .json(&json!({"refresh_token": rt}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ref_resp.status(), 503);
+
+        // /oauth/introspect ALWAYS fails closed with 503
+        let intro_resp = client
+            .post(format!("{base}/oauth/introspect"))
+            .json(&json!({"token": at}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(intro_resp.status(), 503);
+
+        // Prometheus /metrics increments authnz_cache_errors_total
+        let metrics_text = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            metrics_text.contains("authnz_cache_errors_total"),
+            "expected authnz_cache_errors_total in /metrics output"
+        );
+
+        // Clearing fault restores normal operation
+        state.cache.set_revocation_backend_fault(false);
+        let me_ok = client
+            .get(format!("{base}/auth/me"))
+            .bearer_auth(&at)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(me_ok.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn wave4_server_stamps_and_enforces_iss_aud_while_introspecting_m2m_audiences() {
+        let mut cfg = test_ed25519_config(3600);
+        cfg.public_issuer_url = "https://auth.wave4.test".to_string();
+        cfg.token_audience = Some("https://auth-api.wave4.test".to_string());
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+        let admin_tok = seed_superadmin_and_token(&state).await;
+
+        // 1. User login tokens carry configured iss & aud
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/register"))
+                .json(&json!({
+                    "username": "w4_user",
+                    "email": "w4_user@example.com",
+                    "password": "Wave4Strong!2026"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            201
+        );
+        let login: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({
+                "identifier": "w4_user@example.com",
+                "password": "Wave4Strong!2026"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let at = login["access_token"].as_str().unwrap();
+        let claims = state.jwt.read().await.decode_and_verify(at).unwrap();
+        assert_eq!(claims.extra["iss"], json!("https://auth.wave4.test"));
+        assert_eq!(claims.extra["aud"], json!("https://auth-api.wave4.test"));
+
+        // 2. M2M token minted for a different downstream audience cannot access Auth N&Z /auth/me
+        //    but CAN be introspected by /oauth/introspect (which returns iss & aud)
+        let sc: Value = client
+            .post(format!("{base}/admin/service-clients"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({"name": "w4-billing", "scopes": ["read:invoices", "introspect"]}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let cid = sc["client_id"].as_str().unwrap();
+        let csec = sc["client_secret"].as_str().unwrap();
+        let m2m_resp: Value = client
+            .post(format!("{base}/oauth/token"))
+            .basic_auth(cid, Some(csec))
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("scope", "read:invoices"),
+                ("audience", "https://billing.wave4.test"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let m2m_at = m2m_resp["access_token"].as_str().unwrap();
+
+        // Auth N&Z's own /auth/me rejects a token whose audience is billing.wave4.test
+        let me_rej = client
+            .get(format!("{base}/auth/me"))
+            .bearer_auth(m2m_at)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(me_rej.status(), 401);
+
+        // /oauth/introspect validates issuer and reports active + iss + aud for downstream service
+        let intro: Value = client
+            .post(format!("{base}/oauth/introspect"))
+            .basic_auth(cid, Some(csec))
+            .json(&json!({"token": m2m_at}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(intro["active"], json!(true));
+        assert_eq!(intro["iss"], json!("https://auth.wave4.test"));
+        assert_eq!(intro["aud"], json!("https://billing.wave4.test"));
+    }
+
+    #[tokio::test]
+    async fn wave6_defense_in_depth_login_uniform_errors_metrics_cardinality_req_id_admin_ceiling_and_pkce(
+    ) {
+        let cfg = test_ed25519_config(3600);
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+        let superadmin_tok = seed_superadmin_and_token(&state).await;
+
+        // 1. Default password hashing algorithm is Argon2id
+        let pw = "Wave6StrongPass!2026";
+        assert_eq!(
+            client
+                .post(format!("{base}/auth/register"))
+                .json(&json!({
+                    "username": "w6_user",
+                    "email": "w6_user@example.com",
+                    "password": pw
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            201
+        );
+        let stored_user = state
+            .store
+            .get_user_by_identifier("w6_user@example.com")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            stored_user.hashed_password.starts_with("$argon2id$"),
+            "new accounts must default to Argon2id"
+        );
+
+        // 2. Login failure & lockout return uniform 401 without revealing remaining attempts or lockout
+        for _ in 0..6 {
+            let bad = client
+                .post(format!("{base}/auth/login"))
+                .json(
+                    &json!({"identifier": "w6_user@example.com", "password": "WrongPassword!999"}),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), 401);
+            let body: Value = bad.json().await.unwrap();
+            assert_eq!(body["detail"], json!("Invalid credentials provided."));
+        }
+        // Locked out even with the right password from same IP -> still uniform 401
+        let locked_valid = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "w6_user@example.com", "password": pw}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked_valid.status(), 401);
+        let locked_body: Value = locked_valid.json().await.unwrap();
+        assert_eq!(
+            locked_body["detail"],
+            json!("Invalid credentials provided.")
+        );
+
+        // 3. X-Request-ID sanitization (valid echoed, invalid/oversized replaced with fresh UUID)
+        let r_ok = client
+            .get(format!("{base}/health/live"))
+            .header("X-Request-ID", "trace_ok-123.45")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r_ok.headers()
+                .get("x-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("trace_ok-123.45")
+        );
+        let too_long = "x".repeat(80);
+        let r_long = client
+            .get(format!("{base}/health/live"))
+            .header("X-Request-ID", &too_long)
+            .send()
+            .await
+            .unwrap();
+        let gen_id = r_long
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_ne!(gen_id, too_long);
+        assert!(Uuid::parse_str(gen_id).is_ok());
+
+        let r_bad_chars = client
+            .get(format!("{base}/health/live"))
+            .header("X-Request-ID", "bad/id with spaces")
+            .send()
+            .await
+            .unwrap();
+        let gen_id2 = r_bad_chars
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(Uuid::parse_str(gen_id2).is_ok());
+
+        // 4. Metrics cardinality uses MatchedPath template, never raw UUID path
+        let probe_ws_id = Uuid::new_v4().to_string();
+        let _ = client
+            .get(format!("{base}/workspaces/{probe_ws_id}"))
+            .bearer_auth(&superadmin_tok)
+            .send()
+            .await
+            .unwrap();
+        let metrics_text = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            metrics_text.contains(r#"path="/workspaces/{workspace_id}""#),
+            "expected MatchedPath template in Prometheus metrics"
+        );
+        assert!(
+            !metrics_text.contains(&probe_ws_id),
+            "raw UUID path must never appear as a Prometheus label"
+        );
+
+        // 5. Admin role normalization & delegation ceiling (admin cannot grant admin/superadmin)
+        let admin_created: Value = client
+            .post(format!("{base}/admin/users"))
+            .bearer_auth(&superadmin_tok)
+            .json(&json!({
+                "username": "w6_admin",
+                "email": "w6_admin@example.com",
+                "password": "AdminPassword!2026",
+                "roles": ["  ADMIN  "]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(admin_created["user"]["roles"], json!(["admin"]));
+
+        let admin_login: Value = client
+            .post(format!("{base}/auth/login"))
+            .json(&json!({"identifier": "w6_admin@example.com", "password": "AdminPassword!2026"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let regular_admin_tok = admin_login["access_token"].as_str().unwrap();
+
+        // Admin CANNOT grant admin role
+        let admin_to_admin = client
+            .post(format!("{base}/admin/users"))
+            .bearer_auth(regular_admin_tok)
+            .json(&json!({
+                "username": "w6_peer_admin",
+                "email": "w6_peer_admin@example.com",
+                "password": "PeerPassword!2026",
+                "roles": ["admin"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(admin_to_admin.status(), 403);
+
+        // Unknown role rejected with 422
+        let unknown_role = client
+            .post(format!("{base}/admin/users"))
+            .bearer_auth(regular_admin_tok)
+            .json(&json!({
+                "username": "w6_unknown",
+                "email": "w6_unknown@example.com",
+                "password": "PeerPassword!2026",
+                "roles": ["nonexistent_role"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown_role.status(), 422);
+
+        // Admin CAN provision developer/editor/viewer with whitespace/case normalized & deduplicated
+        let dev_resp = client
+            .post(format!("{base}/admin/users"))
+            .bearer_auth(regular_admin_tok)
+            .json(&json!({
+                "username": "w6_dev",
+                "email": "w6_dev@example.com",
+                "password": "DevPassword!2026",
+                "roles": ["  Developer ", "EDITOR", "developer"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dev_resp.status(), 201);
+        let dev_body: Value = dev_resp.json().await.unwrap();
+        assert_eq!(dev_body["user"]["roles"], json!(["developer", "editor"]));
+
+        // 6. POST /auth/oauth/{provider}/exchange requires PKCE code_verifier (>= 43 chars)
+        let missing_pkce = client
+            .post(format!("{base}/auth/oauth/google/exchange"))
+            .json(&json!({"code": "dummy-code"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_pkce.status(), 400);
+        let short_pkce = client
+            .post(format!("{base}/auth/oauth/google/exchange"))
+            .json(&json!({"code": "dummy-code", "code_verifier": "too-short"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(short_pkce.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn wave7_n1_unverified_oauth_signup_purged_on_all_mailbox_proofs_and_saml_jit() {
+        use authnz_core::device::hash_token_sha256;
+        use base64::engine::general_purpose::STANDARD;
+        use rsa::pkcs1::EncodeRsaPublicKey;
+        use rsa::pkcs1v15::SigningKey as RsaSigningKey;
+        use rsa::signature::{SignatureEncoding, Signer};
+        use rsa::RsaPrivateKey;
+        use sha2::{Digest, Sha256};
+        use x509_cert::der::asn1::{BitString, OctetString};
+        use x509_cert::der::pem::LineEnding;
+        use x509_cert::der::EncodePem;
+        use x509_cert::name::RdnSequence;
+        use x509_cert::serial_number::SerialNumber;
+        use x509_cert::spki::{
+            AlgorithmIdentifierOwned, ObjectIdentifier, SubjectPublicKeyInfoOwned,
+        };
+        use x509_cert::time::{Time, Validity};
+        use x509_cert::{Certificate, TbsCertificate, Version};
+
+        let mut cfg = test_ed25519_config(3600);
+        cfg.oauth_allow_unverified_signup = true;
+        let (state, base) = spawn_test_server(cfg).await;
+        let client = reqwest::Client::new();
+
+        // Helper: provision a pre-hijacked unverified OAuth user with an active identity link
+        async fn seed_prehijacked(state: &Arc<AppState>, email: &str, sub: &str) -> UserRecord {
+            let (u, is_new) = routes::oauth::provision_sso_user(
+                state,
+                json!({
+                    "provider": "microsoft",
+                    "provider_user_id": sub,
+                    "email": email,
+                    "email_verified": false,
+                }),
+                "127.0.0.1",
+            )
+            .await
+            .unwrap();
+            assert!(is_new);
+            assert!(!u.is_email_verified());
+            assert_eq!(
+                state.store.list_user_identities(u.id).await.unwrap().len(),
+                1
+            );
+            assert!(u.metadata.get("oauth_providers").is_some());
+            u
+        }
+
+        // 1a. Recovery via password reset purges unverified identity links & marks verified
+        let u_reset = seed_prehijacked(&state, "victim_reset@example.com", "att-reset").await;
+        let raw_reset = "wave7_reset_tok_0123456789abcdef";
+        state
+            .store
+            .create_password_reset_token(
+                u_reset.id,
+                &hash_token_sha256(raw_reset),
+                Some("127.0.0.1"),
+                Utc::now() + Duration::minutes(15),
+            )
+            .await
+            .unwrap();
+        let r_reset = client
+            .post(format!("{base}/auth/reset-password"))
+            .json(&json!({"token": raw_reset, "new_password": "RealOwnerPassword!2026"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_reset.status(), 200);
+        let reset_body: Value = r_reset.json().await.unwrap();
+        assert_eq!(reset_body["identities_purged"], json!(true));
+        assert!(reset_body["notice"]
+            .as_str()
+            .unwrap_or("")
+            .contains("re-link"));
+        assert!(state
+            .store
+            .list_user_identities(u_reset.id)
+            .await
+            .unwrap()
+            .is_empty());
+        let u_reset_after = state
+            .store
+            .get_user_by_id(u_reset.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(u_reset_after.is_email_verified());
+        assert!(u_reset_after.metadata.get("oauth_providers").is_none());
+        assert!(u_reset_after.has_password());
+
+        // 1b. Recovery via verify-email purges unverified identity links & revokes attacker token
+        let u_ver = seed_prehijacked(&state, "victim_verify@example.com", "att-verify").await;
+        let attacker_tok = state
+            .jwt
+            .read()
+            .await
+            .create_access_token(
+                &u_ver.id.to_string(),
+                Some(
+                    json!({"roles": ["viewer"], "tv": u_ver.token_version})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+                900,
+            )
+            .unwrap();
+        let raw_ver = "wave7_verify_email_tok_0123456789";
+        state
+            .store
+            .create_verification_token(
+                Some(u_ver.id),
+                &u_ver.email,
+                "email_verify",
+                &hash_token_sha256(raw_ver),
+                Some("127.0.0.1"),
+                Utc::now() + Duration::minutes(15),
+            )
+            .await
+            .unwrap();
+        let r_ver = client
+            .post(format!("{base}/auth/verify-email"))
+            .json(&json!({"token": raw_ver}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ver.status(), 200);
+        let ver_body: Value = r_ver.json().await.unwrap();
+        assert_eq!(ver_body["identities_purged"], json!(true));
+        assert!(ver_body["notice"]
+            .as_str()
+            .unwrap_or("")
+            .contains("re-link"));
+        assert!(state
+            .store
+            .list_user_identities(u_ver.id)
+            .await
+            .unwrap()
+            .is_empty());
+        let u_ver_after = state.store.get_user_by_id(u_ver.id).await.unwrap().unwrap();
+        assert!(u_ver_after.is_email_verified());
+        assert!(u_ver_after.metadata.get("oauth_providers").is_none());
+        assert!(u_ver_after.token_version > u_ver.token_version);
+        let r_att_me = client
+            .get(format!("{base}/auth/me"))
+            .bearer_auth(&attacker_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_att_me.status(), 401);
+
+        // 1c. Recovery via magic-link login purges unverified identity links
+        let u_magic = seed_prehijacked(&state, "victim_magic@example.com", "att-magic").await;
+        let raw_magic = "wave7_magic_tok_0123456789abcdef";
+        state
+            .store
+            .create_verification_token(
+                Some(u_magic.id),
+                &u_magic.email,
+                "magic_link",
+                &hash_token_sha256(raw_magic),
+                Some("127.0.0.1"),
+                Utc::now() + Duration::minutes(15),
+            )
+            .await
+            .unwrap();
+        let r_magic = client
+            .post(format!("{base}/auth/magic-link/verify"))
+            .json(&json!({"token": raw_magic}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_magic.status(), 200);
+        let magic_body: Value = r_magic.json().await.unwrap();
+        assert_eq!(magic_body["identities_purged"], json!(true));
+        assert!(magic_body["notice"]
+            .as_str()
+            .unwrap_or("")
+            .contains("re-link"));
+        assert!(state
+            .store
+            .list_user_identities(u_magic.id)
+            .await
+            .unwrap()
+            .is_empty());
+        let u_magic_after = state
+            .store
+            .get_user_by_id(u_magic.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(u_magic_after.is_email_verified());
+        assert!(u_magic_after.metadata.get("oauth_providers").is_none());
+
+        // 1d. Recovery via email-OTP login purges unverified identity links
+        let u_otp = seed_prehijacked(&state, "victim_otp@example.com", "att-otp").await;
+        let otp_code = "654321";
+        let otp_hash = hash_token_sha256(&format!("otp:{}:{otp_code}", u_otp.email));
+        state
+            .store
+            .create_verification_token(
+                Some(u_otp.id),
+                &u_otp.email,
+                "email_otp",
+                &otp_hash,
+                Some("127.0.0.1"),
+                Utc::now() + Duration::minutes(15),
+            )
+            .await
+            .unwrap();
+        let r_otp = client
+            .post(format!("{base}/auth/email-otp/verify"))
+            .json(&json!({"email": u_otp.email, "code": otp_code}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_otp.status(), 200);
+        let otp_body: Value = r_otp.json().await.unwrap();
+        assert_eq!(otp_body["identities_purged"], json!(true));
+        assert!(otp_body["notice"]
+            .as_str()
+            .unwrap_or("")
+            .contains("re-link"));
+        assert!(state
+            .store
+            .list_user_identities(u_otp.id)
+            .await
+            .unwrap()
+            .is_empty());
+        let u_otp_after = state.store.get_user_by_id(u_otp.id).await.unwrap().unwrap();
+        assert!(u_otp_after.is_email_verified());
+        assert!(u_otp_after.metadata.get("oauth_providers").is_none());
+
+        // 2. SAML JIT for an unlisted email domain (without trusted_email_verified) is rejected
+        // under default oauth_allow_unverified_signup=false
+        let mut rng = rand::rngs::OsRng;
+        let rsa_sk = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+        let pub_der = rsa_sk.to_public_key().to_pkcs1_der().unwrap();
+        let alg = AlgorithmIdentifierOwned {
+            oid: ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1"),
+            parameters: None,
+        };
+        let cert = Certificate {
+            tbs_certificate: TbsCertificate {
+                version: Version::V3,
+                serial_number: SerialNumber::new(&[1]).unwrap(),
+                signature: alg.clone(),
+                issuer: RdnSequence::default(),
+                validity: Validity {
+                    not_before: Time::UtcTime(
+                        x509_cert::der::asn1::UtcTime::from_unix_duration(
+                            std::time::Duration::from_secs(1_700_000_000),
+                        )
+                        .unwrap(),
+                    ),
+                    not_after: Time::UtcTime(
+                        x509_cert::der::asn1::UtcTime::from_unix_duration(
+                            std::time::Duration::from_secs(2_000_000_000),
+                        )
+                        .unwrap(),
+                    ),
+                },
+                subject: RdnSequence::default(),
+                subject_public_key_info: SubjectPublicKeyInfoOwned {
+                    algorithm: alg.clone(),
+                    subject_public_key: BitString::from_bytes(pub_der.as_bytes()).unwrap(),
+                },
+                issuer_unique_id: None,
+                subject_unique_id: None,
+                extensions: None,
+            },
+            signature_algorithm: alg,
+            signature: BitString::from_bytes(OctetString::new(vec![0u8; 32]).unwrap().as_bytes())
+                .unwrap(),
+        };
+        let cert_pem = cert.to_pem(LineEnding::LF).unwrap();
+
+        let mut saml_cfg = test_ed25519_config(3600);
+        saml_cfg.public_issuer_url = "https://auth.example.com".into();
+        let (saml_state, saml_base) = spawn_test_server(saml_cfg).await;
+        let admin_tok = seed_superadmin_and_token(&saml_state).await;
+        let create = client
+            .post(format!("{saml_base}/admin/sso/providers"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({
+                "slug": "strict-saml",
+                "display_name": "Strict SAML",
+                "protocol": "saml",
+                "idp_entity_id": "https://idp.strict.example",
+                "idp_sso_url": "https://idp.strict.example/sso",
+                "idp_certificate_pem": cert_pem,
+                "email_domains": ["authorized.example"]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create.status(), 201);
+
+        let login_res: Value = client
+            .get(format!("{saml_base}/auth/saml/strict-saml/login"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let req_id = login_res["request_id"].as_str().unwrap();
+        let sp_entity = "https://auth.example.com/auth/saml/strict-saml/metadata";
+        let acs_url = "https://auth.example.com/auth/saml/strict-saml/acs";
+        let future = (Utc::now() + Duration::minutes(10)).to_rfc3339();
+        let assertion_id = "_saml_unlisted_dom_1";
+        let unsigned_assertion = format!(
+            r#"<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="{assertion_id}" IssueInstant="2026-12-12T00:00:00Z" Version="2.0"><saml:Issuer>https://idp.strict.example</saml:Issuer><saml:Subject><saml:NameID Format="urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress">outsider@other-domain.example</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData InResponseTo="{req_id}" NotOnOrAfter="{future}" Recipient="{acs_url}"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="2020-01-01T00:00:00Z" NotOnOrAfter="{future}"><saml:AudienceRestriction><saml:Audience>{sp_entity}</saml:Audience></saml:AudienceRestriction></saml:Conditions></saml:Assertion>"#
+        );
+        let doc_a = roxmltree::Document::parse(&unsigned_assertion).unwrap();
+        let c14n_a = authnz_core::saml::exclusive_c14n(doc_a.root_element(), None, &[]);
+        let digest_b64 = STANDARD.encode(Sha256::digest(c14n_a.as_bytes()));
+        let signed_info = format!(
+            r##"<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:CanonicalizationMethod><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"></ds:SignatureMethod><ds:Reference URI="#{assertion_id}"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"></ds:Transform><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"></ds:DigestMethod><ds:DigestValue>{digest_b64}</ds:DigestValue></ds:Reference></ds:SignedInfo>"##
+        );
+        let doc_si = roxmltree::Document::parse(&signed_info).unwrap();
+        let c14n_si = authnz_core::saml::exclusive_c14n(doc_si.root_element(), None, &[]);
+        let signer = RsaSigningKey::<Sha256>::new(rsa_sk);
+        let sig_b64 = STANDARD.encode(signer.sign(c14n_si.as_bytes()).to_vec());
+        let sig_block = format!(
+            r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue></ds:Signature>"#
+        );
+        let signed_assertion =
+            unsigned_assertion.replacen("</saml:Issuer>", &format!("</saml:Issuer>{sig_block}"), 1);
+        let saml_xml = format!(
+            r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" ID="_resp_unlisted_1" Version="2.0" IssueInstant="2026-12-12T00:00:00Z" Destination="{acs_url}" InResponseTo="{req_id}"><saml:Issuer xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">https://idp.strict.example</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>{signed_assertion}</samlp:Response>"#
+        );
+        let saml_b64 = STANDARD.encode(&saml_xml);
+        let acs_rej = client
+            .post(format!("{saml_base}/auth/saml/strict-saml/acs"))
+            .header("Accept", "application/json")
+            .form(&[("SAMLResponse", saml_b64.as_str()), ("RelayState", req_id)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(acs_rej.status(), 403);
+        let err_body: Value = acs_rej.json().await.unwrap();
+        assert_eq!(err_body["code"], json!("EMAIL_NOT_VERIFIED"));
+        assert!(saml_state
+            .store
+            .get_user_by_identifier("outsider@other-domain.example")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn wave7_n2_weak_secret_guard_and_n4_safe_defaults_warning() {
+        // N2: Postgres in development (without explicit ephemeral opt-in) rejects committed weak secrets
+        let mut cfg = test_ed25519_config(3600);
+        cfg.environment = "development".into();
+        cfg.store_backend = StoreBackendConfig::Postgres;
+        cfg.allow_ephemeral_dev_secrets = false;
+        cfg.key_encryption_key_configured = true;
+        cfg.key_encryption_key = "change_me_in_production_32_byte_key".into();
+        assert!(
+            cfg.validate_security().is_err(),
+            "committed docker-compose KEK must be rejected in development with Postgres"
+        );
+
+        // Committed docker-compose 64-hex JWT_SECRET_KEY must be rejected even with Ed25519 enabled
+        cfg.key_encryption_key =
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90".into();
+        cfg.jwt_secret_key_configured = true;
+        cfg.jwt_secret_key =
+            "9d4e5f6a7b8c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e".into();
+        assert!(
+            cfg.validate_security().is_err(),
+            "committed docker-compose JWT_SECRET_KEY must be rejected"
+        );
+
+        // Distinct strong keys pass
+        cfg.jwt_secret_key =
+            "f0e1d2c3b4a5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f".into();
+        assert!(cfg.validate_security().is_ok());
+
+        // Production never allows AUTHNZ_ALLOW_EPHEMERAL_DEV_SECRETS to bypass weak-secret checks
+        let mut prod_cfg = cfg.clone();
+        prod_cfg.environment = "production".into();
+        prod_cfg.allow_ephemeral_dev_secrets = true;
+        prod_cfg.key_encryption_key = "change-me-still-weak-32-byte-secret!".into();
+        assert!(prod_cfg.validate_security().is_err());
+
+        // N4: Revocation fail-closed defaults true in development; forward_auth_default_deny stays prod-only;
+        // non-prod Postgres warning explicitly names FORWARD_AUTH_DEFAULT_DENY=false when active
+        let fresh_dev = AppConfig::from_env();
+        if std::env::var("REVOCATION_FAIL_CLOSED").is_err() {
+            assert!(fresh_dev.revocation_fail_closed);
+        }
+        if !fresh_dev.is_production() && std::env::var("FORWARD_AUTH_DEFAULT_DENY").is_err() {
+            assert!(!fresh_dev.forward_auth_default_deny);
+        }
+
+        cfg.forward_auth_default_deny = false;
+        cfg.docs_enabled = true;
+        let warn = cfg
+            .non_prod_postgres_warning()
+            .expect("expected warning for non-prod Postgres");
+        assert!(warn.contains("FORWARD_AUTH_DEFAULT_DENY=false"));
+        assert!(warn.contains("Swagger /docs"));
+
+        cfg.environment = "production".into();
+        assert!(cfg.non_prod_postgres_warning().is_none());
+    }
+
+    #[tokio::test]
+    async fn wave7_n5_swagger_docs_disabled_in_prod_and_vendored_self_csp() {
+        let client = reqwest::Client::new();
+
+        // 1. Disabled (production default) -> 404 on /docs and all /docs/assets/*
+        let mut cfg_off = test_ed25519_config(3600);
+        cfg_off.docs_enabled = false;
+        let (_s_off, base_off) = spawn_test_server(cfg_off).await;
+        for path in [
+            "/docs",
+            "/docs/assets/swagger-ui.css",
+            "/docs/assets/swagger-ui-bundle.js",
+            "/docs/assets/swagger-init.js",
+        ] {
+            let r = client
+                .get(format!("{base_off}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                404,
+                "expected 404 on {path} when docs_enabled=false"
+            );
+        }
+
+        // 2. Enabled -> self-hosted vendored assets, zero external CDN, strict script-src 'self' CSP
+        let mut cfg_on = test_ed25519_config(3600);
+        cfg_on.docs_enabled = true;
+        let (_s_on, base_on) = spawn_test_server(cfg_on).await;
+        let r_docs = client.get(format!("{base_on}/docs")).send().await.unwrap();
+        assert_eq!(r_docs.status(), 200);
+        let csp = r_docs
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(csp.contains("script-src 'self'"));
+        assert!(!csp.contains("unpkg.com"));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert_eq!(
+            r_docs
+                .headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            r_docs
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            r_docs
+                .headers()
+                .get("referrer-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let html = r_docs.text().await.unwrap();
+        assert!(!html.contains("unpkg.com"));
+        assert!(html.contains("/docs/assets/swagger-ui.css"));
+        assert!(html.contains("/docs/assets/swagger-ui-bundle.js"));
+        assert!(html.contains("/docs/assets/swagger-init.js"));
+        assert!(html.contains("SwaggerUIBundle"));
+
+        for (path, expected_ct) in [
+            ("/docs/assets/swagger-ui.css", "text/css"),
+            (
+                "/docs/assets/swagger-ui-bundle.js",
+                "application/javascript",
+            ),
+            ("/docs/assets/swagger-init.js", "application/javascript"),
+        ] {
+            let asset = client.get(format!("{base_on}{path}")).send().await.unwrap();
+            assert_eq!(asset.status(), 200);
+            let ct = asset
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(ct.contains(expected_ct));
+            assert!(!asset.bytes().await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn wave7_n6_ssrf_ranges_redirects_and_dns_rebinding_protection() {
+        use crate::ssrf::{
+            build_outbound_http_client_with_resolver, build_pinned_outbound_client,
+            validate_outbound_url, validate_outbound_url_with_resolver, HostResolver, LookupFuture,
+        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Disallowed literal IP ranges & protocols
+        for blocked in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8000/health",
+            "https://10.0.0.5/hook",
+            "https://172.16.0.1/hook",
+            "https://192.168.1.1/hook",
+            "https://100.64.0.1/hook",
+            "http://[::ffff:169.254.169.254]/",
+            "http://0.0.0.0/",
+            "http://198.18.0.1/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[::1]:8000/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "https://user:pass@93.184.216.34/hook",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_outbound_url(blocked, false, false).await.is_err(),
+                "expected SSRF guard to reject {blocked}"
+            );
+        }
+        // Non-HTTPS rejected in production
+        assert!(
+            validate_outbound_url("http://93.184.216.34/hook", true, false)
+                .await
+                .is_err()
+        );
+        // Public HTTPS allowed
+        let (ok_url, ok_addrs) = validate_outbound_url("https://93.184.216.34/hook", true, false)
+            .await
+            .expect("public HTTPS IP should be allowed");
+        assert_eq!(ok_url.scheme(), "https");
+        assert_eq!(ok_addrs.len(), 1);
+
+        // 2. Reject if ANY resolved address in DNS set is disallowed (not just the first)
+        struct MixedResolver;
+        impl HostResolver for MixedResolver {
+            fn lookup(&self, _host: String, port: u16) -> LookupFuture {
+                Box::pin(async move {
+                    Ok(vec![
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), port),
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), port),
+                    ])
+                })
+            }
+        }
+        assert!(validate_outbound_url_with_resolver(
+            "https://mixed.example.test/hook",
+            true,
+            false,
+            &MixedResolver
+        )
+        .await
+        .is_err());
+
+        // 3. DNS-rebinding TOCTOU test:
+        // Stub returns a public IP on lookup #1 and 127.0.0.1 (a real local trap listener) on lookup #2.
+        let trap_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trap_addr = trap_listener.local_addr().unwrap();
+        let trap_hit = Arc::new(AtomicBool::new(false));
+        let trap_hit_bg = trap_hit.clone();
+        tokio::spawn(async move {
+            if let Ok((_sock, _)) = trap_listener.accept().await {
+                trap_hit_bg.store(true, Ordering::SeqCst);
+            }
+        });
+
+        struct RebindingStubResolver {
+            calls: AtomicUsize,
+            trap_port: u16,
+        }
+        impl HostResolver for RebindingStubResolver {
+            fn lookup(&self, _host: String, port: u16) -> LookupFuture {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let p = if port == 0 { self.trap_port } else { port };
+                Box::pin(async move {
+                    if n == 0 {
+                        // First lookup: public IP (TEST-NET-2 198.51.100.1)
+                        Ok(vec![SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                            p,
+                        )])
+                    } else {
+                        // Second lookup: attacker rebinds to loopback!
+                        Ok(vec![SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                            p,
+                        )])
+                    }
+                })
+            }
+        }
+
+        let stub = Arc::new(RebindingStubResolver {
+            calls: AtomicUsize::new(0),
+            trap_port: trap_addr.port(),
+        });
+        let target_url = format!("http://rebind.attacker.test:{}/hook", trap_addr.port());
+        let (_parsed, vetted) =
+            validate_outbound_url_with_resolver(&target_url, false, false, stub.as_ref())
+                .await
+                .expect("first lookup returns public IP");
+        assert_eq!(stub.calls.load(Ordering::SeqCst), 1);
+
+        // Pinned client uses vetted addr directly (never triggers lookup #2)
+        let pinned_client = build_pinned_outbound_client(
+            "rebind.attacker.test",
+            &vetted,
+            std::time::Duration::from_millis(150),
+        )
+        .unwrap();
+        let _ = pinned_client.get(&target_url).send().await;
+        assert_eq!(stub.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !trap_hit.load(Ordering::SeqCst),
+            "pinned client must never connect to rebound loopback address"
+        );
+
+        // Connect-time SsrfSafeDnsResolver ALSO blocks lookup #2 (which returns 127.0.0.1)
+        let filtering_client = build_outbound_http_client_with_resolver(
+            false,
+            std::time::Duration::from_secs(2),
+            stub.clone(),
+        )
+        .unwrap();
+        let rebind_res = filtering_client.get(&target_url).send().await;
+        assert!(
+            rebind_res.is_err(),
+            "SsrfSafeDnsResolver must block rebound 127.0.0.1 at connect time"
+        );
+        assert_eq!(stub.calls.load(Ordering::SeqCst), 2);
+        assert!(
+            !trap_hit.load(Ordering::SeqCst),
+            "rebound request must never reach loopback listener"
+        );
+
+        // 4. Redirect test: outbound_http_client MUST NOT follow 302 into internal targets
+        let imds_hit = Arc::new(AtomicBool::new(false));
+        let imds_hit_bg = imds_hit.clone();
+        let redir_app = Router::new()
+            .route(
+                "/start",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/imds")],
+                    )
+                }),
+            )
+            .route(
+                "/imds",
+                axum::routing::get(move || {
+                    let flag = imds_hit_bg.clone();
+                    async move {
+                        flag.store(true, Ordering::SeqCst);
+                        "secret-imds-creds"
+                    }
+                }),
+            );
+        let redir_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(redir_listener, redir_app).await;
+        });
+        let no_redir_client =
+            crate::ssrf::build_outbound_http_client(true, std::time::Duration::from_secs(2))
+                .unwrap();
+        let redir_resp = no_redir_client
+            .get(format!("http://{redir_addr}/start"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redir_resp.status(), 302);
+        assert!(!imds_hit.load(Ordering::SeqCst));
+
+        // 5. Admin webhook & OIDC provider registration enforce SSRF guard when allow_private=false
+        let mut cfg_strict = test_ed25519_config(3600);
+        cfg_strict.allow_private_outbound_urls = false;
+        let (strict_state, strict_base) = spawn_test_server(cfg_strict).await;
+        let admin_tok = seed_superadmin_and_token(&strict_state).await;
+        let http = reqwest::Client::new();
+        let wh_rej = http
+            .post(format!("{strict_base}/admin/webhooks"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({"url": "http://169.254.169.254/latest/meta-data/"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wh_rej.status(), 400);
+        let sso_rej = http
+            .post(format!("{strict_base}/admin/sso/providers"))
+            .bearer_auth(&admin_tok)
+            .json(&json!({
+                "slug": "evil-imds",
+                "display_name": "Evil",
+                "protocol": "oidc",
+                "client_id": "cid",
+                "issuer_url": "http://169.254.169.254/latest/meta-data/"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(sso_rej.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn wave7_1_f1_ssrf_clients_ignore_env_proxies() {
+        use crate::ssrf::{
+            build_outbound_http_client_with_resolver, build_pinned_outbound_client, HostResolver,
+            LookupFuture,
+        };
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::OnceLock;
+
+        // Serialize mutation of process-global proxy env vars and restore on drop.
+        static ENV_PROXY_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        let _guard = ENV_PROXY_MUTEX
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        struct ProxyEnvGuard {
+            prev_http: Option<String>,
+            prev_https: Option<String>,
+            prev_all: Option<String>,
+        }
+        impl Drop for ProxyEnvGuard {
+            fn drop(&mut self) {
+                for (k, v) in [
+                    ("HTTP_PROXY", &self.prev_http),
+                    ("HTTPS_PROXY", &self.prev_https),
+                    ("ALL_PROXY", &self.prev_all),
+                ] {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _env_restore = ProxyEnvGuard {
+            prev_http: std::env::var("HTTP_PROXY").ok(),
+            prev_https: std::env::var("HTTPS_PROXY").ok(),
+            prev_all: std::env::var("ALL_PROXY").ok(),
+        };
+
+        // Start a local TCP listener acting as a fake proxy; assert zero connections arrive.
+        let fake_proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = fake_proxy.local_addr().unwrap();
+        let proxy_hit = Arc::new(AtomicBool::new(false));
+        let proxy_hit_bg = proxy_hit.clone();
+        tokio::spawn(async move {
+            if let Ok((_sock, _)) = fake_proxy.accept().await {
+                proxy_hit_bg.store(true, Ordering::SeqCst);
+            }
+        });
+        let proxy_url = format!("http://{proxy_addr}");
+        std::env::set_var("HTTP_PROXY", &proxy_url);
+        std::env::set_var("HTTPS_PROXY", &proxy_url);
+        std::env::set_var("ALL_PROXY", &proxy_url);
+
+        // 1. Outbound SSRF client with stub resolver mapping `blocked.test` -> `127.0.0.1`
+        struct BlockedStubResolver;
+        impl HostResolver for BlockedStubResolver {
+            fn lookup(&self, _host: String, port: u16) -> LookupFuture {
+                Box::pin(async move {
+                    Ok(vec![SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+                        port,
+                    )])
+                })
+            }
+        }
+        let outbound_client = build_outbound_http_client_with_resolver(
+            false,
+            std::time::Duration::from_secs(2),
+            Arc::new(BlockedStubResolver),
+        )
+        .unwrap();
+        let err = outbound_client
+            .get("http://blocked.test/")
+            .send()
+            .await
+            .expect_err("blocked.test -> 127.0.0.1 must be rejected by SsrfSafeDnsResolver");
+        let mut saw_permission_denied = false;
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+        while let Some(src) = cur {
+            if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
+                if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                    saw_permission_denied = true;
+                    break;
+                }
+            }
+            if src.to_string().contains("SSRF guard blocked") {
+                saw_permission_denied = true;
+                break;
+            }
+            cur = src.source();
+        }
+        assert!(
+            saw_permission_denied,
+            "expected PermissionDenied from SsrfSafeDnsResolver, got: {err:?}"
+        );
+        assert!(
+            !proxy_hit.load(Ordering::SeqCst),
+            "outbound SSRF client must ignore HTTP_PROXY/HTTPS_PROXY"
+        );
+
+        // 2. Pinned outbound client connects directly to the pinned address, bypassing fake proxy
+        let target_app = Router::new().route("/ping", axum::routing::get(|| async { "pinned-ok" }));
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(target_listener, target_app).await;
+        });
+        let pinned_client = build_pinned_outbound_client(
+            "pinned.example.test",
+            &[target_addr],
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        let resp = pinned_client
+            .get(format!(
+                "http://pinned.example.test:{}/ping",
+                target_addr.port()
+            ))
+            .send()
+            .await
+            .expect("pinned client must connect directly to pinned address");
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "pinned-ok");
+        assert!(
+            !proxy_hit.load(Ordering::SeqCst),
+            "pinned outbound client must ignore HTTP_PROXY/HTTPS_PROXY"
+        );
+    }
+
+    #[tokio::test]
+    async fn wave7_n7_concurrent_legacy_mfa_backup_code_migration_atomic() {
+        let state = AppState::from_config(test_ed25519_config(3600))
+            .await
+            .unwrap();
+        let hp = state
+            .hash_password_blocking("LegacyMfaPass!2026".into())
+            .await
+            .unwrap();
+        let hash_a = state.mfa.hash_backup_code("AAAA-1111");
+        let hash_b = state.mfa.hash_backup_code("BBBB-2222");
+        let user = state
+            .store
+            .create_user(authnz_store::CreateUserInput {
+                username: "legacy_mfa_race".into(),
+                email: "legacy_mfa_race@example.com".into(),
+                hashed_password: hp,
+                is_active: true,
+                roles: vec!["viewer".into()],
+                metadata: json!({
+                    "mfa_enabled": true,
+                    "backup_codes": [hash_a.clone(), hash_b.clone()],
+                }),
+            })
+            .await
+            .unwrap();
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(12));
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let st = state.clone();
+            let b = barrier.clone();
+            let uid = user.id;
+            let codes = vec![hash_a.clone(), hash_b.clone()];
+            let ha = hash_a.clone();
+            handles.push(tokio::spawn(async move {
+                b.wait().await;
+                let migrated = st
+                    .store
+                    .migrate_legacy_mfa_backup_codes(uid, &codes)
+                    .await
+                    .unwrap();
+                let consumed = st.store.consume_mfa_backup_code(uid, &ha).await.unwrap();
+                (migrated, consumed)
+            }));
+        }
+
+        let mut migrated_wins = 0usize;
+        let mut consumed_wins = 0usize;
+        for h in handles {
+            let (m, c) = h.await.unwrap();
+            if m {
+                migrated_wins += 1;
+            }
+            if c {
+                consumed_wins += 1;
+            }
+        }
+        assert_eq!(
+            migrated_wins, 1,
+            "exactly one caller must perform legacy backfill"
+        );
+        assert_eq!(consumed_wins, 1, "exactly one caller must consume hash_a");
+        assert_eq!(
+            state.store.count_mfa_backup_codes(user.id).await.unwrap(),
+            1,
+            "only hash_b must remain (zero code re-insertion)"
+        );
+        let refreshed = state.store.get_user_by_id(user.id).await.unwrap().unwrap();
+        assert!(refreshed.metadata.get("backup_codes").is_none());
+    }
+
+    #[test]
+    fn wave7_n9_webauthn_origin_url_parsing() {
+        let mut prod = test_ed25519_config(3600);
+        prod.environment = "production".into();
+        prod.webauthn_rp_id = "example.com".into();
+        prod.frontend_url = "https://app.example.com".into();
+        prod.cors_allowed_origins = vec!["https://app.example.com".into()];
+        prod.webauthn_allowed_origins = vec![
+            "android:apk-key-hash:trusted_android_hash".into(),
+            "ios:bundle-id:com.example.authnz".into(),
+        ];
+
+        // Allowed in production
+        assert!(routes::webauthn::verify_origin_for_config(
+            &prod,
+            "https://example.com"
+        ));
+        assert!(routes::webauthn::verify_origin_for_config(
+            &prod,
+            "https://sub.example.com"
+        ));
+        assert!(routes::webauthn::verify_origin_for_config(
+            &prod,
+            "android:apk-key-hash:trusted_android_hash"
+        ));
+        assert!(routes::webauthn::verify_origin_for_config(
+            &prod,
+            "ios:bundle-id:com.example.authnz"
+        ));
+
+        // Rejected in production
+        for bad in [
+            "javascript://app.example.com",
+            "http://sub.example.com",
+            "http://example.com",
+            "http://localhost:3000",
+            "https://evil-example.com",
+            "https://user:pass@app.example.com",
+            "https://app.example.com/extra-path",
+            "android:apk-key-hash:unlisted_hash",
+            "ios:bundle-id:com.evil.app",
+            "",
+        ] {
+            assert!(
+                !routes::webauthn::verify_origin_for_config(&prod, bad),
+                "expected production WebAuthn verify_origin to reject '{bad}'"
+            );
+        }
+
+        // Dev/testing allows http://localhost:3000 but still rejects javascript:// and http://sub.example.com
+        let mut dev = prod.clone();
+        dev.environment = "development".into();
+        dev.webauthn_rp_id = "example.com".into();
+        dev.cors_allowed_origins = vec!["http://localhost:3000".into()];
+        assert!(routes::webauthn::verify_origin_for_config(
+            &dev,
+            "http://localhost:3000"
+        ));
+        assert!(!routes::webauthn::verify_origin_for_config(
+            &dev,
+            "javascript://app.example.com"
+        ));
+        assert!(!routes::webauthn::verify_origin_for_config(
+            &dev,
+            "http://sub.example.com"
+        ));
     }
 }
