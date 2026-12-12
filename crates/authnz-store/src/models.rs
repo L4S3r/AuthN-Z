@@ -3,6 +3,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+fn default_tokens_valid_after() -> DateTime<Utc> {
+    DateTime::UNIX_EPOCH
+}
+
+fn default_token_version() -> i64 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserRecord {
     pub id: Uuid,
@@ -15,6 +23,12 @@ pub struct UserRecord {
     pub created_at: DateTime<Utc>,
     pub roles: Vec<String>,
     pub metadata: Value,
+    #[serde(default = "default_tokens_valid_after")]
+    pub tokens_valid_after: DateTime<Utc>,
+    #[serde(default = "default_token_version")]
+    pub token_version: i64,
+    #[serde(default)]
+    pub mfa_last_totp_step: Option<i64>,
 }
 
 impl UserRecord {

@@ -9,6 +9,7 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::error::{AuthNZError, Result};
 
@@ -59,7 +60,7 @@ pub struct Jwks {
 /// Asymmetric Ed25519 signing key pair with `kid` and PEM/JWK export.
 pub struct Ed25519KeyPair {
     pub kid: String,
-    pkcs8_pem: String,
+    pkcs8_pem: Zeroizing<String>,
     public_raw: [u8; 32],
 }
 
@@ -74,7 +75,7 @@ impl Ed25519KeyPair {
             .unwrap_or_else(|| format!("ed25519-{}", &Uuid::new_v4().simple().to_string()[..12]));
         Ok(Self {
             kid,
-            pkcs8_pem: pkcs8.to_string(),
+            pkcs8_pem: Zeroizing::new(pkcs8.to_string()),
             public_raw,
         })
     }
@@ -85,13 +86,13 @@ impl Ed25519KeyPair {
             .map_err(|e| AuthNZError::Crypto(format!("Invalid Ed25519 PKCS#8 PEM: {e}")))?;
         Ok(Self {
             kid: kid.into(),
-            pkcs8_pem: pem.to_string(),
+            pkcs8_pem: Zeroizing::new(pem.to_string()),
             public_raw: signing.verifying_key().to_bytes(),
         })
     }
 
     pub fn pkcs8_pem(&self) -> &str {
-        &self.pkcs8_pem
+        self.pkcs8_pem.as_str()
     }
 
     pub fn encoding_key(&self) -> Result<EncodingKey> {
@@ -115,31 +116,53 @@ impl Ed25519KeyPair {
 
 /// Stateless JWT minting & verification service supporting legacy HS256 and v2 EdDSA + JWKS.
 pub struct JwtService {
-    hs256_secret: Option<String>,
+    hs256_secret: Option<Zeroizing<String>>,
     hs256_accept_until: Option<i64>,
     ed25519_primary: Option<Ed25519KeyPair>,
     extra_public_jwks: Vec<Jwk>,
+    issuer: Option<String>,
+    audience: Option<String>,
 }
 
 impl JwtService {
     /// Construct a legacy HS256-compatible service (matches Python v1 `TokenService`).
     pub fn hs256(secret: impl Into<String>) -> Self {
         Self {
-            hs256_secret: Some(secret.into()),
+            hs256_secret: Some(Zeroizing::new(secret.into())),
             hs256_accept_until: None,
             ed25519_primary: None,
             extra_public_jwks: Vec::new(),
+            issuer: None,
+            audience: None,
         }
     }
 
     /// Construct a v2 asymmetric EdDSA service with optional legacy HS256 verification fallback.
     pub fn ed25519(primary: Ed25519KeyPair, legacy_hs256_secret: Option<String>) -> Self {
         Self {
-            hs256_secret: legacy_hs256_secret,
+            hs256_secret: legacy_hs256_secret.map(Zeroizing::new),
             hs256_accept_until: None,
             ed25519_primary: Some(primary),
             extra_public_jwks: Vec::new(),
+            issuer: None,
+            audience: None,
         }
+    }
+
+    /// Configure the default `iss` (issuer) and `aud` (audience) stamped on minted JWTs
+    /// and enforced by `decode_and_verify`.
+    pub fn with_issuer_audience(
+        mut self,
+        issuer: Option<String>,
+        audience: Option<String>,
+    ) -> Self {
+        self.issuer = issuer
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        self.audience = audience
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
     }
 
     /// Set a UTC Unix timestamp cutoff after which legacy HS256 tokens are no longer accepted.
@@ -174,16 +197,52 @@ impl JwtService {
         extra_claims: Option<Map<String, Value>>,
         lifetime_seconds: i64,
     ) -> Result<String> {
+        self.create_access_token_with_family(subject_id, extra_claims, lifetime_seconds, None)
+    }
+
+    pub fn create_access_token_with_family(
+        &self,
+        subject_id: &str,
+        extra_claims: Option<Map<String, Value>>,
+        lifetime_seconds: i64,
+        family_id: Option<String>,
+    ) -> Result<String> {
         let now = Utc::now().timestamp();
-        let claims = build_claims(
+        let claims = self.build_claims(
             subject_id,
             now,
             now + lifetime_seconds,
             TokenType::Access,
-            None,
+            family_id,
             extra_claims,
         );
         self.sign(&claims)
+    }
+
+    /// Mint a paired access + refresh JWT sharing the same `family_id` so family revocation
+    /// (single-session logout or refresh token theft cascade) revokes active access tokens too.
+    pub fn create_token_pair(
+        &self,
+        subject_id: &str,
+        extra_claims: Option<Map<String, Value>>,
+        access_lifetime_seconds: i64,
+        refresh_lifetime_seconds: i64,
+        family_id: Option<String>,
+    ) -> Result<(String, String)> {
+        let fid = family_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        let access = self.create_access_token_with_family(
+            subject_id,
+            extra_claims.clone(),
+            access_lifetime_seconds,
+            Some(fid.clone()),
+        )?;
+        let refresh = self.create_refresh_token(
+            subject_id,
+            extra_claims,
+            refresh_lifetime_seconds,
+            Some(fid),
+        )?;
+        Ok((access, refresh))
     }
 
     pub fn create_refresh_token(
@@ -195,7 +254,7 @@ impl JwtService {
     ) -> Result<String> {
         let now = Utc::now().timestamp();
         let fid = family_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        let claims = build_claims(
+        let claims = self.build_claims(
             subject_id,
             now,
             now + lifetime_seconds,
@@ -204,6 +263,47 @@ impl JwtService {
             extra_claims,
         );
         self.sign(&claims)
+    }
+
+    fn build_claims(
+        &self,
+        subject_id: &str,
+        iat: i64,
+        exp: i64,
+        token_type: TokenType,
+        family_id: Option<String>,
+        extra_claims: Option<Map<String, Value>>,
+    ) -> TokenClaims {
+        let mut extra = Map::new();
+        if let Some(map) = extra_claims {
+            for (k, v) in map {
+                if !matches!(
+                    k.as_str(),
+                    "sub" | "iat" | "exp" | "jti" | "type" | "family_id"
+                ) {
+                    extra.insert(k, v);
+                }
+            }
+        }
+        if let Some(iss) = self.issuer.as_deref() {
+            extra
+                .entry("iss".to_string())
+                .or_insert_with(|| Value::String(iss.to_string()));
+        }
+        if let Some(aud) = self.audience.as_deref() {
+            extra
+                .entry("aud".to_string())
+                .or_insert_with(|| Value::String(aud.to_string()));
+        }
+        TokenClaims {
+            sub: subject_id.to_string(),
+            iat,
+            exp,
+            jti: Uuid::new_v4().to_string(),
+            token_type,
+            family_id,
+            extra,
+        }
     }
 
     fn sign(&self, claims: &TokenClaims) -> Result<String> {
@@ -216,22 +316,33 @@ impl JwtService {
         }
         if let Some(secret) = &self.hs256_secret {
             let header = Header::new(Algorithm::HS256);
-            let key = EncodingKey::from_secret(secret.as_bytes());
+            let key = EncodingKey::from_secret(secret.as_str().as_bytes());
             return encode(&header, claims, &key)
                 .map_err(|e| AuthNZError::Crypto(format!("HS256 JWT signing failed: {e}")));
         }
         Err(AuthNZError::Crypto("No JWT signing key configured.".into()))
     }
 
-    /// Decode and verify a JWT signed with EdDSA (using configured JWKS) or legacy HS256.
+    /// Decode and verify a JWT signed with EdDSA (using configured JWKS) or legacy HS256,
+    /// enforcing configured `iss` and `aud` claims.
     pub fn decode_and_verify(&self, token: &str) -> Result<TokenClaims> {
+        self.decode_with_policy(token, true)
+    }
+
+    /// Decode and verify a JWT enforcing `iss` (when configured) but allowing any `aud`
+    /// (used by RFC 7662 `/oauth/introspect` so downstream service M2M tokens can be introspected).
+    pub fn decode_and_verify_any_audience(&self, token: &str) -> Result<TokenClaims> {
+        self.decode_with_policy(token, false)
+    }
+
+    fn decode_with_policy(&self, token: &str, enforce_audience: bool) -> Result<TokenClaims> {
         let header = decode_header(token)
             .map_err(|e| AuthNZError::InvalidToken(format!("Malformed JWT header: {e}")))?;
 
-        match header.alg {
+        let claims = match header.alg {
             Algorithm::EdDSA => {
                 let jwks = self.jwks();
-                verify_token_with_jwks(token, &jwks)
+                verify_token_with_jwks(token, &jwks)?
             }
             Algorithm::HS256 => {
                 if let Some(cutoff) = self.hs256_accept_until {
@@ -250,20 +361,135 @@ impl JwtService {
                 validation.set_required_spec_claims(&["sub", "exp", "iat", "jti"]);
                 decode::<TokenClaims>(
                     token,
-                    &DecodingKey::from_secret(secret.as_bytes()),
+                    &DecodingKey::from_secret(secret.as_str().as_bytes()),
                     &validation,
                 )
                 .map(|data| data.claims)
-                .map_err(map_jwt_error)
+                .map_err(map_jwt_error)?
             }
-            other => Err(AuthNZError::InvalidToken(format!(
-                "Unsupported JWT algorithm: {other:?}"
-            ))),
-        }
+            other => {
+                return Err(AuthNZError::InvalidToken(format!(
+                    "Unsupported JWT algorithm: {other:?}"
+                )));
+            }
+        };
+
+        let expected_aud = if enforce_audience {
+            self.audience.as_deref()
+        } else {
+            None
+        };
+        validate_issuer_and_audience(&claims, self.issuer.as_deref(), expected_aud)?;
+        Ok(claims)
     }
 }
 
-/// Standalone stateless verification against a JWKS document (used by SDKs, PyO3, napi-rs, WASM).
+/// Validate optional `iss` and `aud` claims on decoded `TokenClaims`.
+pub fn validate_issuer_and_audience(
+    claims: &TokenClaims,
+    expected_issuer: Option<&str>,
+    expected_audience: Option<&str>,
+) -> Result<()> {
+    if let Some(exp_iss) = expected_issuer
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
+        let actual_iss = claims
+            .extra
+            .get("iss")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_end_matches('/'))
+            .unwrap_or("");
+        if actual_iss != exp_iss {
+            return Err(AuthNZError::InvalidToken(format!(
+                "JWT issuer mismatch: expected '{exp_iss}', got '{actual_iss}'."
+            )));
+        }
+    }
+
+    if let Some(exp_aud) = expected_audience.map(str::trim).filter(|s| !s.is_empty()) {
+        let aud_ok = match claims.extra.get("aud") {
+            Some(Value::String(s)) => s == exp_aud,
+            Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str().is_some_and(|s| s == exp_aud)),
+            _ => false,
+        };
+        if !aud_ok {
+            return Err(AuthNZError::InvalidToken(format!(
+                "JWT audience mismatch: expected '{exp_aud}'."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strict access-token JWKS verification for SDKs and native bindings (C, Node, WASM, Python):
+/// pins `alg == EdDSA`, `kty == OKP`, `crv == Ed25519`, enforces `type == "access"`,
+/// requires `sub`, `exp`, `iat`, `jti`, and validates optional `iss` and `aud`.
+pub fn verify_access_token_with_jwks(
+    token: &str,
+    jwks: &Jwks,
+    expected_issuer: Option<&str>,
+    expected_audience: Option<&str>,
+) -> Result<TokenClaims> {
+    let header = decode_header(token)
+        .map_err(|e| AuthNZError::InvalidToken(format!("Malformed JWT header: {e}")))?;
+    if header.alg != Algorithm::EdDSA {
+        return Err(AuthNZError::InvalidToken(format!(
+            "Unsupported JWT algorithm '{:?}'; EdDSA is required.",
+            header.alg
+        )));
+    }
+
+    let candidate = if let Some(kid) = header.kid.as_deref() {
+        jwks.keys.iter().find(|k| k.kid == kid)
+    } else if jwks.keys.len() == 1 {
+        jwks.keys.first()
+    } else {
+        None
+    }
+    .ok_or_else(|| AuthNZError::InvalidToken("No matching signing key in JWKS.".into()))?;
+
+    if candidate.kty != "OKP"
+        || candidate.alg != "EdDSA"
+        || candidate.crv.as_deref() != Some("Ed25519")
+    {
+        return Err(AuthNZError::InvalidToken(format!(
+            "Unsupported JWK key parameters: kty='{}', alg='{}', crv='{:?}'.",
+            candidate.kty, candidate.alg, candidate.crv
+        )));
+    }
+
+    let x = candidate
+        .x
+        .as_deref()
+        .ok_or_else(|| AuthNZError::InvalidToken("EdDSA JWK missing 'x' coordinate.".into()))?;
+    let raw = URL_SAFE_NO_PAD
+        .decode(x)
+        .map_err(|e| AuthNZError::InvalidToken(format!("Invalid EdDSA JWK 'x': {e}")))?;
+    let decoding_key = DecodingKey::from_ed_der(&raw);
+
+    let mut validation = Validation::new(Algorithm::EdDSA);
+    validation.leeway = 0;
+    validation.validate_aud = false;
+    validation.set_required_spec_claims(&["sub", "exp", "iat", "jti"]);
+
+    let claims = decode::<TokenClaims>(token, &decoding_key, &validation)
+        .map(|data| data.claims)
+        .map_err(map_jwt_error)?;
+
+    if claims.token_type != TokenType::Access {
+        return Err(AuthNZError::InvalidToken(
+            "Invalid token type: expected 'access' token.".into(),
+        ));
+    }
+
+    validate_issuer_and_audience(&claims, expected_issuer, expected_audience)?;
+    Ok(claims)
+}
+
+/// Generic stateless JWKS verification for any token type (`access` or `refresh`, used internally
+/// by `JwtService::decode_and_verify` and tests). External SDKs/bindings should call
+/// `verify_access_token_with_jwks`.
 pub fn verify_token_with_jwks(token: &str, jwks: &Jwks) -> Result<TokenClaims> {
     let header = decode_header(token)
         .map_err(|e| AuthNZError::InvalidToken(format!("Malformed JWT header: {e}")))?;
@@ -279,6 +505,11 @@ pub fn verify_token_with_jwks(token: &str, jwks: &Jwks) -> Result<TokenClaims> {
 
     let (alg, decoding_key) = match (candidate.kty.as_str(), candidate.alg.as_str()) {
         ("OKP", "EdDSA") => {
+            if candidate.crv.as_deref().is_some_and(|c| c != "Ed25519") {
+                return Err(AuthNZError::InvalidToken(
+                    "Unsupported OKP curve; only Ed25519 is supported.".into(),
+                ));
+            }
             let x = candidate.x.as_deref().ok_or_else(|| {
                 AuthNZError::InvalidToken("EdDSA JWK missing 'x' coordinate.".into())
             })?;
@@ -306,6 +537,12 @@ pub fn verify_token_with_jwks(token: &str, jwks: &Jwks) -> Result<TokenClaims> {
             )));
         }
     };
+    if header.alg != alg {
+        return Err(AuthNZError::InvalidToken(format!(
+            "JWT header algorithm '{:?}' does not match JWK algorithm '{alg:?}'.",
+            header.alg
+        )));
+    }
 
     let mut validation = Validation::new(alg);
     validation.leeway = 0;
@@ -461,39 +698,69 @@ pub fn verify_oidc_id_token(
     Ok(claims)
 }
 
-fn build_claims(
-    subject_id: &str,
-    iat: i64,
-    exp: i64,
-    token_type: TokenType,
-    family_id: Option<String>,
-    extra_claims: Option<Map<String, Value>>,
-) -> TokenClaims {
-    let mut extra = Map::new();
-    if let Some(map) = extra_claims {
-        for (k, v) in map {
-            if !matches!(
-                k.as_str(),
-                "sub" | "iat" | "exp" | "jti" | "type" | "family_id"
-            ) {
-                extra.insert(k, v);
-            }
-        }
-    }
-    TokenClaims {
-        sub: subject_id.to_string(),
-        iat,
-        exp,
-        jti: Uuid::new_v4().to_string(),
-        token_type,
-        family_id,
-        extra,
-    }
-}
-
 fn map_jwt_error(err: jsonwebtoken::errors::Error) -> AuthNZError {
     match err.kind() {
         ErrorKind::ExpiredSignature => AuthNZError::TokenExpired("Token has expired".into()),
         _ => AuthNZError::InvalidToken(format!("Invalid token: {err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave4_verify_access_token_with_jwks_enforces_type_eddsa_iss_aud_and_expiry() {
+        let kp = Ed25519KeyPair::generate(Some("ed-w4".into())).unwrap();
+        let svc = JwtService::ed25519(kp, None).with_issuer_audience(
+            Some("https://auth.example.com".into()),
+            Some("https://api.example.com".into()),
+        );
+        let jwks = svc.jwks();
+
+        let access = svc.create_access_token("u-1", None, 300).unwrap();
+        let refresh = svc.create_refresh_token("u-1", None, 3600, None).unwrap();
+        let expired = svc.create_access_token("u-1", None, -30).unwrap();
+
+        // Valid access token with matching iss & aud passes
+        let claims = verify_access_token_with_jwks(
+            &access,
+            &jwks,
+            Some("https://auth.example.com/"),
+            Some("https://api.example.com"),
+        )
+        .unwrap();
+        assert_eq!(claims.sub, "u-1");
+        assert_eq!(claims.token_type, TokenType::Access);
+
+        // Refresh token MUST be rejected by verify_access_token_with_jwks (#21)
+        let err_ref = verify_access_token_with_jwks(&refresh, &jwks, None, None).unwrap_err();
+        assert!(matches!(err_ref, AuthNZError::InvalidToken(_)));
+
+        // Wrong issuer / audience MUST be rejected (#18)
+        assert!(verify_access_token_with_jwks(
+            &access,
+            &jwks,
+            Some("https://other-issuer.example.com"),
+            Some("https://api.example.com"),
+        )
+        .is_err());
+        assert!(verify_access_token_with_jwks(
+            &access,
+            &jwks,
+            Some("https://auth.example.com"),
+            Some("https://billing.example.com"),
+        )
+        .is_err());
+
+        // Expired token reports AuthNZError::TokenExpired (#24)
+        let err_exp = verify_access_token_with_jwks(&expired, &jwks, None, None).unwrap_err();
+        assert!(matches!(err_exp, AuthNZError::TokenExpired(_)));
+
+        // Non-OKP / RS256 JWK MUST be rejected even if kid matches (#21)
+        let mut fake_jwks = jwks.clone();
+        fake_jwks.keys[0].kty = "RSA".into();
+        fake_jwks.keys[0].alg = "RS256".into();
+        assert!(verify_access_token_with_jwks(&access, &fake_jwks, None, None).is_err());
     }
 }

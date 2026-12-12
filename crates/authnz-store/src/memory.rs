@@ -32,6 +32,7 @@ struct MemoryData {
     user_identities: Vec<UserIdentityRecord>,
     webauthn_credentials: Vec<WebAuthnCredentialRecord>,
     sso_providers: HashMap<String, SsoProviderRecord>,
+    mfa_backup_codes: HashMap<Uuid, Vec<String>>,
 }
 
 /// Thread-safe in-memory `IdentityStore` for fast tests and zero-DB local contract runs.
@@ -88,6 +89,9 @@ impl IdentityStore for MemoryStore {
             created_at: Utc::now(),
             roles: input.roles,
             metadata: input.metadata,
+            tokens_valid_after: DateTime::UNIX_EPOCH,
+            token_version: 1,
+            mfa_last_totp_step: None,
         };
         g.users.insert(user.id, user.clone());
         Ok(user)
@@ -140,6 +144,7 @@ impl IdentityStore for MemoryStore {
             g.verification_tokens.retain(|t| t.user_id != Some(id));
             g.user_identities.retain(|i| i.user_id != id);
             g.webauthn_credentials.retain(|c| c.user_id != id);
+            g.mfa_backup_codes.remove(&id);
         }
         Ok(removed)
     }
@@ -175,6 +180,105 @@ impl IdentityStore for MemoryStore {
             u.email_verified_at = Some(Utc::now());
         }
         Ok(true)
+    }
+
+    async fn revoke_all_user_tokens(&self, user_id: Uuid) -> Result<(DateTime<Utc>, i64)> {
+        let mut g = self.inner.write().await;
+        let now = Utc::now();
+        if let Some(u) = g.users.get_mut(&user_id) {
+            u.tokens_valid_after = now;
+            u.token_version = u.token_version.saturating_add(1);
+            return Ok((u.tokens_valid_after, u.token_version));
+        }
+        Ok((now, 1))
+    }
+
+    async fn record_mfa_totp_step(&self, user_id: Uuid, step: i64) -> Result<bool> {
+        let mut g = self.inner.write().await;
+        let Some(u) = g.users.get_mut(&user_id) else {
+            return Ok(false);
+        };
+        if u.mfa_last_totp_step.is_some_and(|prev| step <= prev) {
+            return Ok(false);
+        }
+        u.mfa_last_totp_step = Some(step);
+        Ok(true)
+    }
+
+    async fn reset_mfa_totp_step(&self, user_id: Uuid) -> Result<()> {
+        let mut g = self.inner.write().await;
+        if let Some(u) = g.users.get_mut(&user_id) {
+            u.mfa_last_totp_step = None;
+        }
+        Ok(())
+    }
+
+    async fn replace_mfa_backup_codes(&self, user_id: Uuid, code_hashes: &[String]) -> Result<()> {
+        let mut g = self.inner.write().await;
+        if code_hashes.is_empty() {
+            g.mfa_backup_codes.remove(&user_id);
+        } else {
+            g.mfa_backup_codes.insert(user_id, code_hashes.to_vec());
+        }
+        Ok(())
+    }
+
+    async fn migrate_legacy_mfa_backup_codes(
+        &self,
+        user_id: Uuid,
+        code_hashes: &[String],
+    ) -> Result<bool> {
+        if code_hashes.is_empty() {
+            return Ok(false);
+        }
+        let mut g = self.inner.write().await;
+        let has_legacy = g
+            .users
+            .get(&user_id)
+            .and_then(|u| u.metadata.as_object())
+            .and_then(|m| m.get("backup_codes"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if !has_legacy {
+            return Ok(false);
+        }
+        let already_present = g
+            .mfa_backup_codes
+            .get(&user_id)
+            .is_some_and(|v| !v.is_empty());
+        if !already_present {
+            g.mfa_backup_codes.insert(user_id, code_hashes.to_vec());
+        }
+        if let Some(u) = g.users.get_mut(&user_id) {
+            if let Some(obj) = u.metadata.as_object_mut() {
+                obj.remove("backup_codes");
+            }
+        }
+        Ok(!already_present)
+    }
+
+    async fn consume_mfa_backup_code(&self, user_id: Uuid, code_hash: &str) -> Result<bool> {
+        let mut g = self.inner.write().await;
+        let Some(codes) = g.mfa_backup_codes.get_mut(&user_id) else {
+            return Ok(false);
+        };
+        let mut matched_idx: Option<usize> = None;
+        for (idx, stored) in codes.iter().enumerate() {
+            if code_hash.as_bytes().ct_eq(stored.as_bytes()).into() && matched_idx.is_none() {
+                matched_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = matched_idx {
+            codes.remove(idx);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn count_mfa_backup_codes(&self, user_id: Uuid) -> Result<usize> {
+        let g = self.inner.read().await;
+        Ok(g.mfa_backup_codes.get(&user_id).map_or(0, Vec::len))
     }
 
     async fn create_verification_token(

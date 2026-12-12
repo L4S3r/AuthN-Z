@@ -5,6 +5,7 @@ use argon2::{
     Algorithm, Argon2, Params, Version,
 };
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::error::{AuthNZError, Result};
 
@@ -39,7 +40,7 @@ pub struct PasswordHasherConfig {
 impl Default for PasswordHasherConfig {
     fn default() -> Self {
         Self {
-            default_algorithm: HashAlgorithm::Bcrypt,
+            default_algorithm: HashAlgorithm::Argon2id,
             bcrypt_work_factor: 12,
             argon2_time_cost: 3,
             argon2_memory_cost_kib: 65536,
@@ -98,8 +99,15 @@ impl PasswordHasher {
                     .map_err(|e| AuthNZError::Crypto(format!("Argon2id hashing failed: {e}")))?;
                 Ok(hash.to_string())
             }
-            HashAlgorithm::Bcrypt => bcrypt::hash(plain_password, self.config.bcrypt_work_factor)
-                .map_err(|e| AuthNZError::Crypto(format!("Bcrypt hashing failed: {e}"))),
+            HashAlgorithm::Bcrypt => {
+                if plain_password.len() > 72 {
+                    return Err(AuthNZError::BadRequest(
+                        "Password exceeds the 72-byte maximum length supported by bcrypt. Use argon2id or a shorter password.".into(),
+                    ));
+                }
+                bcrypt::hash(plain_password, self.config.bcrypt_work_factor)
+                    .map_err(|e| AuthNZError::Crypto(format!("Bcrypt hashing failed: {e}")))
+            }
         }
     }
 
@@ -123,6 +131,24 @@ impl PasswordHasher {
         } else {
             false
         }
+    }
+
+    /// Hash an owned plaintext password and immediately zeroize the buffer on drop/exit.
+    pub fn hash_owned(
+        &self,
+        mut plain_password: String,
+        algorithm: Option<HashAlgorithm>,
+    ) -> Result<String> {
+        let res = self.hash(&plain_password, algorithm);
+        plain_password.zeroize();
+        res
+    }
+
+    /// Verify an owned plaintext password and immediately zeroize the buffer on exit.
+    pub fn verify_owned(&self, mut plain_password: String, hashed_password: &str) -> bool {
+        let ok = self.verify(&plain_password, hashed_password);
+        plain_password.zeroize();
+        ok
     }
 
     /// Check whether a stored hash should be upgraded to the target algorithm/cost parameters.
@@ -163,5 +189,42 @@ impl PasswordHasher {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave6_argon2id_default_and_bcrypt_72_byte_guard() {
+        let cfg = PasswordHasherConfig {
+            argon2_memory_cost_kib: 4096,
+            argon2_time_cost: 1,
+            argon2_parallelism: 1,
+            ..PasswordHasherConfig::default()
+        };
+        assert_eq!(cfg.default_algorithm, HashAlgorithm::Argon2id);
+
+        let hasher = PasswordHasher::new(cfg).unwrap();
+        let default_hash = hasher.hash("Wave6Default!2026", None).unwrap();
+        assert!(default_hash.starts_with("$argon2id$"));
+        assert!(hasher.verify("Wave6Default!2026", &default_hash));
+
+        // Bcrypt MUST reject >72 UTF-8 bytes instead of silently truncating
+        let pw_73 = "a".repeat(73);
+        let err = hasher
+            .hash(&pw_73, Some(HashAlgorithm::Bcrypt))
+            .unwrap_err();
+        assert!(matches!(err, AuthNZError::BadRequest(_)));
+
+        // Bcrypt accepts exactly 72 bytes, and Argon2id handles >72 bytes cleanly
+        let pw_72 = "b".repeat(72);
+        let bc_72 = hasher.hash(&pw_72, Some(HashAlgorithm::Bcrypt)).unwrap();
+        assert!(hasher.verify(&pw_72, &bc_72));
+
+        let pw_128 = "c".repeat(128);
+        let ar_128 = hasher.hash(&pw_128, Some(HashAlgorithm::Argon2id)).unwrap();
+        assert!(hasher.verify(&pw_128, &ar_128));
     }
 }
