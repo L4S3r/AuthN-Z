@@ -120,7 +120,10 @@ jobs:
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist --compatibility ${{ matrix.manylinux || 'off' }}
+          # The platform tag comes from the `manylinux` input only. Passing `--compatibility` in
+          # `args` as well gave maturin two platform tags on Linux ("Expected only one platform
+          # tag but found 2") and failed the manylinux wheel build.
+          args: --release --out dist
           manylinux: ${{ matrix.manylinux || 'off' }}
 
       - name: Upload wheel artifact
