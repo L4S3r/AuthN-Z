@@ -41,6 +41,7 @@ Following the critical self-hosted audit against Supabase Auth (GoTrue), BetterA
 
 ### Wave 4 — Consumer Auth Polish, Abuse Protection & Customizable Emails
 - **Bot & Abuse Gate:** Pluggable **Cloudflare Turnstile**, **hCaptcha**, and **reCAPTCHA v3** verification middleware on `/auth/register`, `/auth/login`, `/auth/magic-link/request`, and `/auth/forgot-password`.
+- **GeoIP & Impossible Travel Anomaly Detection:** Optional MaxMind GeoLite2 / IPInfo lookup computing velocity between consecutive logins; flags `SUSPICIOUS` impossible-travel logins, triggers automatic step-up MFA, and emits `CRITICAL` audit + webhook events.
 - **Phone / SMS & WhatsApp OTP:** Pluggable SMS provider trait (`Twilio`, `AWS SNS`, `Vonage`, custom webhook sender) for phone-number signup, MFA, and passwordless OTP.
 - **Anonymous / Guest Account Upgrade:** Issue low-privilege guest sessions (`POST /auth/anonymous`) that seamlessly promote to permanent password, passkey, or OAuth accounts preserving the same `user_id`.
 - **Customizable Localized Email Templates:** File- or database-backed Handlebars/MJML HTML + plain-text templates with per-locale overrides (`en`, `ar`, `fr`, `de`, `es`, etc.) and custom branding.
