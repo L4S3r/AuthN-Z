@@ -64,11 +64,20 @@ async def test_openid_discovery_jwks_and_cross_language_eddsa(contract_client):
         assert jwk["crv"] == "Ed25519"
         assert jwk["alg"] == "EdDSA"
 
-        # Cross-language verification #1: Python PyJWT + cryptography
+        # Cross-language verification #1: Python PyJWT + cryptography (enforcing iss & aud)
         pub_key = OKPAlgorithm.from_jwk(json.dumps(jwk))
-        decoded = pyjwt.decode(access_token, pub_key, algorithms=["EdDSA"])
+        decoded = pyjwt.decode(
+            access_token,
+            pub_key,
+            algorithms=["EdDSA"],
+            issuer=d["issuer"],
+            audience=d["issuer"],
+            options={"require": ["exp", "sub", "jti", "iat"]},
+        )
         assert decoded["sub"] == user_id
         assert decoded["type"] == "access"
+        assert decoded["iss"] == d["issuer"]
+        assert decoded["aud"] == d["issuer"]
 
         # Cross-language verification #2: Node.js native crypto Ed25519 JWK verify
         if shutil.which("node"):
