@@ -5,6 +5,28 @@ All notable changes to `l4s3r-authnz` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0](https://github.com/L4S3r/AuthN-Z/compare/v2.0.0...v2.1.0) (2026-12-12)
+
+
+### Features
+
+* **api:** add email verification, magic link otp, and account linking ([60b6002](https://github.com/L4S3r/AuthN-Z/commit/60b6002d37066476403cfe980c6e0db5c5d57c17))
+* **api:** add live openapi 3.1, embedded regorus engine, and admin console ui ([4e1b1ea](https://github.com/L4S3r/AuthN-Z/commit/4e1b1eac38599431b712c9e4bd0c4c85c2269bf8))
+* **api:** add oauth 2.1 m2m tokens, dynamic oidc, and pure-rust saml 2.0 sso ([a82a032](https://github.com/L4S3r/AuthN-Z/commit/a82a0321d5eabf506807cef28f15b01085ea586e))
+* **api:** upgrade webauthn passkeys to level 3 with indexed credentials ([f0e8a20](https://github.com/L4S3r/AuthN-Z/commit/f0e8a20cae10b9e1e26dc81a94304c3e6fd516e7))
+* **web:** add zero-dependency browser, react, and vue client sdk ([06ced5f](https://github.com/L4S3r/AuthN-Z/commit/06ced5f4f76d08efec6d1d820fe06d013100e17d))
+
+
+### Bug Fixes
+
+* **tools:** drop unimported AsyncClient annotation for python 3.12 contract tests ([e4896ef](https://github.com/L4S3r/AuthN-Z/commit/e4896ef6273e2f40d9196b6af6426f95a24827f9))
+
+
+### Documentation
+
+* **docs:** consolidate roadmap, extract tasktracker roadmap, and remove obsolete v1 doc ([a568051](https://github.com/L4S3r/AuthN-Z/commit/a568051255fc2502424376b88dd658488d0efacd))
+* **docs:** move roadmap files into docs/ and record v2.2+ next wave ([5a5e7ad](https://github.com/L4S3r/AuthN-Z/commit/5a5e7ad3d026689cdba55adcbca0c5246f4b7be1))
+
 ## [2.0.0](https://github.com/L4S3r/AuthN-Z/compare/v1.2.2...v2.0.0) (2026-12-11)
 
 

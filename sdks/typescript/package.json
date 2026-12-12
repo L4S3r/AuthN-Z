@@ -1,6 +1,6 @@
 {
   "name": "@l4s3r/authnz-sdk",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Zero-dependency TypeScript/Node.js SDK and middleware (Express, Fastify, Next.js/Fetch) for Auth N&Z.",
   "license": "MIT",
   "type": "module",

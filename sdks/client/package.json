@@ -1,6 +1,6 @@
 {
   "name": "@l4s3r/authnz-client",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Zero-dependency browser, React 18/19, and Vue 3 client SDK for Auth N&Z (auto-refresh, WebAuthn Level 3 Passkeys, Magic Link/OTP, MFA, Account Linking, Enterprise OIDC/SAML SSO, Workspaces).",
   "license": "MIT",
   "type": "module",

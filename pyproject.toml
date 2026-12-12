@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "l4s3r-authnz"
-version = "2.0.0"
+version = "2.1.0"
 description = "Python v2.0 SDK, FastAPI guards, SQLAlchemy linked-identity mixin, and PyO3 native Rust core for Auth N&Z."
 readme = "README.md"
 authors = [{ name = "L4S3r" }]

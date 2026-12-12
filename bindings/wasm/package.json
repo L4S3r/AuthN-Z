@@ -1,6 +1,6 @@
 {
   "name": "@l4s3r/authnz-wasm",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Verify-only WebAssembly bindings for Auth N&Z (JWKS JWT verification, Standard Webhooks, RBAC/ABAC policy evaluation).",
   "license": "MIT",
   "scripts": {
